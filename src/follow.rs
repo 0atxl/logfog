@@ -50,6 +50,43 @@ pub async fn follow_path(
     }
 }
 
+pub async fn follow_session(
+    engine: Arc<RwLock<Engine>>,
+    file_id: u32,
+    session_dir: PathBuf,
+    tx: broadcast::Sender<String>,
+) {
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(8);
+    let _watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if res.is_ok() {
+            let _ = wake_tx.blocking_send(());
+        }
+    }) {
+        Ok(mut w) => {
+            if let Err(err) = w.watch(&session_dir, notify::RecursiveMode::NonRecursive) {
+                eprintln!("logfog: watch {}: {err}", session_dir.display());
+            }
+            Some(w)
+        }
+        Err(err) => {
+            eprintln!("logfog: notify: {err}");
+            None
+        }
+    };
+    let mut ticker = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            _ = wake_rx.recv() => {}
+            _ = ticker.tick() => {}
+        }
+        let ids = {
+            let mut eng = engine.write().unwrap_or_else(|e| e.into_inner());
+            eng.poll_file(file_id).unwrap_or_default()
+        };
+        broadcast_ids(&engine, &tx, ids).await;
+    }
+}
+
 pub async fn follow_stdin(engine: Arc<RwLock<Engine>>, tx: broadcast::Sender<String>) {
     let file_id = {
         let mut eng = engine.write().unwrap_or_else(|e| e.into_inner());
@@ -103,13 +140,7 @@ pub async fn follow_command(
     };
     let file_id = {
         let mut eng = engine.write().unwrap_or_else(|e| e.into_inner());
-        match eng.ingest_live_bytes(origin, Vec::new()) {
-            Ok(id) => id,
-            Err(err) => {
-                eprintln!("logfog: {err:#}");
-                return;
-            }
-        }
+        eng.ingest_live_stream(origin)
     };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();

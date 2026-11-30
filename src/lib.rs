@@ -15,6 +15,7 @@ pub mod query;
 pub mod run;
 pub mod session;
 pub mod sources;
+pub mod spool;
 pub mod state;
 pub mod timeutil;
 pub mod tui;

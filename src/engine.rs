@@ -1,15 +1,15 @@
 //! The in-memory engine: files + sparse index + Drain miner.
 
 use crate::drain::{self, Miner};
-use crate::index::{FileBytes, IndexedFile, LogIndex, Record};
+use crate::index::{FacetRef, FileBytes, IndexedFile, LogIndex, Record};
 use crate::parser;
 use crate::query::{self, FieldOp, Pred, Query};
 use crate::timeutil::format_ns;
-use crate::types::{estimate_tokens, FacetValue, Level, Origin, SourceKind};
+use crate::types::{estimate_tokens, Level, Origin, SourceKind};
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -61,21 +61,60 @@ impl Engine {
             last_ts_ns: 0,
             live,
             has_ansi,
-            events: Vec::new(),
+            min_retained_offset: 0,
+            events: VecDeque::new(),
         });
         self.consume(id, false);
         Ok(id)
     }
 
-    pub fn ingest_session(&mut self, session_id: &str, followable: bool) -> Result<u32> {
-        let path = crate::state::spool_path(session_id);
-        if !path.is_file() {
+    /// Create an ephemeral rolling-spool file for a live stream (stdin, SSH,
+    /// Docker, journald) so long-running tails never grow unbounded in RAM.
+    pub fn ingest_live_stream(&mut self, origin: Origin) -> u32 {
+        let dir = crate::state::ephemeral_spool_dir(origin.kind.as_str());
+        let bytes =
+            FileBytes::open_rolling_writer(dir.clone(), crate::state::retain_bytes(), true, true)
+                .unwrap_or_else(|_| FileBytes::Buf(Vec::new()));
+        self.index.add_file(IndexedFile {
+            origin,
+            bytes,
+            path: Some(dir),
+            inode: None,
+            indexed_upto: 0,
+            next_line: 1,
+            last_ts_ns: 0,
+            live: true,
+            has_ansi: false,
+            min_retained_offset: 0,
+            events: VecDeque::new(),
+        })
+    }
+
+    pub fn ingest_session(&mut self, session_id: &str, _followable: bool) -> Result<u32> {
+        if !crate::state::session_exists(session_id) {
             anyhow::bail!("no session {session_id}");
         }
-        let id = self.ingest_path(&path, followable)?;
-        let file = self.index.file_mut(id);
-        file.origin.name = format!("session:{session_id}");
-        file.live = true;
+        let dir = crate::state::session_dir(session_id);
+        self.ingest_session_dir(&dir, &format!("session:{session_id}"))
+    }
+
+    pub fn ingest_session_dir(&mut self, dir: &Path, label: &str) -> Result<u32> {
+        let bytes = FileBytes::open_rolling_reader(dir.to_path_buf())?;
+        let min_retained = bytes.min_retained_offset();
+        let id = self.index.add_file(IndexedFile {
+            origin: Origin::named(SourceKind::File, label, ""),
+            bytes,
+            path: Some(dir.to_path_buf()),
+            inode: None,
+            indexed_upto: min_retained,
+            next_line: 1,
+            last_ts_ns: 0,
+            live: true,
+            has_ansi: false,
+            min_retained_offset: min_retained,
+            events: VecDeque::new(),
+        });
+        self.consume(id, false);
         Ok(id)
     }
 
@@ -110,7 +149,8 @@ impl Engine {
             last_ts_ns: 0,
             live: false,
             has_ansi,
-            events: Vec::new(),
+            min_retained_offset: 0,
+            events: VecDeque::new(),
         });
         self.consume(id, false);
         Ok(id)
@@ -143,25 +183,7 @@ impl Engine {
         if let Some(id) = self.stdin_id {
             return id;
         }
-        let id = self.index.add_file(IndexedFile {
-            origin: Origin::named(SourceKind::Stdin, "stdin", "stdin"),
-            bytes: FileBytes::open_spool(&crate::state::spool_path(&format!(
-                "stdin-{}",
-                std::process::id()
-            )))
-            .unwrap_or(FileBytes::Buf(Vec::new())),
-            path: Some(crate::state::spool_path(&format!(
-                "stdin-{}",
-                std::process::id()
-            ))),
-            inode: None,
-            indexed_upto: 0,
-            next_line: 1,
-            last_ts_ns: 0,
-            live: true,
-            has_ansi: false,
-            events: Vec::new(),
-        });
+        let id = self.ingest_live_stream(Origin::named(SourceKind::Stdin, "stdin", "stdin"));
         self.stdin_id = Some(id);
         id
     }
@@ -177,13 +199,49 @@ impl Engine {
             if !self.index.file_mut(file_id).bytes.extend_buf(extra) {
                 return Vec::new();
             }
+            let min_off = self.index.file(file_id).bytes.min_retained_offset();
+            if min_off > self.index.file(file_id).min_retained_offset {
+                self.index.evict_file_before(file_id, min_off);
+            }
         }
         self.consume(file_id, streaming)
     }
 
-    /// Re-read a followed file. Rotation (shorter file or new inode) starts a
-    /// new buffer so the old lines stay searchable.
+    /// Re-read a followed file or attached rolling spool session.
     pub fn poll_file(&mut self, file_id: u32) -> Result<Vec<u32>> {
+        let refresh = match &mut self.index.file_mut(file_id).bytes {
+            FileBytes::RollingReader(reader) => Some(reader.refresh()?),
+            _ => None,
+        };
+        if let Some(status) = refresh {
+            if status.generation_changed {
+                self.index.evict_all_for_file(file_id);
+                let f = self.index.file_mut(file_id);
+                f.indexed_upto = status.min_retained_offset;
+                f.next_line = 1;
+                f.last_ts_ns = 0;
+                f.min_retained_offset = status.min_retained_offset;
+                let mut ids = self.consume(file_id, true);
+                ids.extend(self.flush_if_stale(file_id)?);
+                return Ok(ids);
+            }
+            if status.min_retained_offset > self.index.file(file_id).min_retained_offset {
+                self.index
+                    .evict_file_before(file_id, status.min_retained_offset);
+            }
+            {
+                let f = self.index.file_mut(file_id);
+                if f.indexed_upto < status.min_retained_offset {
+                    f.indexed_upto = status.min_retained_offset;
+                }
+            }
+            if status.logical_len <= self.index.file(file_id).indexed_upto {
+                return self.flush_if_stale(file_id);
+            }
+            let mut ids = self.consume(file_id, true);
+            ids.extend(self.flush_if_stale(file_id)?);
+            return Ok(ids);
+        }
         let Some(path) = self.index.file(file_id).path.clone() else {
             return Ok(Vec::new());
         };
@@ -217,7 +275,7 @@ impl Engine {
             let f = self.index.file_mut(id);
             f.path = Some(path.to_path_buf());
             f.inode = inode;
-            return Ok(self.index.file(id).events.clone());
+            return Ok(self.index.file(id).events.iter().copied().collect());
         }
         if disk_len == cur_len {
             return self.flush_if_stale(file_id);
@@ -233,7 +291,7 @@ impl Engine {
 
     fn flush_if_stale(&mut self, file_id: u32) -> Result<Vec<u32>> {
         let file = self.index.file(file_id);
-        let pending = file.bytes.len() as u64 > file.indexed_upto;
+        let pending = file.bytes.byte_len() > file.indexed_upto;
         if !pending {
             self.hold_since.remove(&file_id);
             return Ok(Vec::new());
@@ -257,7 +315,8 @@ impl Engine {
 
     fn consume(&mut self, file_id: u32, streaming: bool) -> Vec<u32> {
         let before = self.index.event_count();
-        let start = self.index.file(file_id).indexed_upto;
+        let min_retained = self.index.file(file_id).bytes.min_retained_offset();
+        let start = self.index.file(file_id).indexed_upto.max(min_retained);
         let total = self.index.file(file_id).bytes.byte_len();
         if start > total {
             return Vec::new();
@@ -357,7 +416,7 @@ impl Engine {
     }
 
     pub fn len(&self) -> u32 {
-        self.index.event_count()
+        self.index.live_count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -375,8 +434,7 @@ impl Engine {
 
     pub fn search(&self, q: &Query, from_ns: Option<i64>, to_ns: Option<i64>) -> Vec<u32> {
         let mut out = Vec::new();
-        let n = self.index.event_count();
-        for id in 0..n {
+        for id in self.index.live_ids() {
             if self.matches(id, q, from_ns, to_ns) {
                 out.push(id);
             }
@@ -418,7 +476,7 @@ impl Engine {
                 }
             }
             Pred::Field { key, op, neg } => {
-                let ok = self.index.facet_match(id, key, |v| field_ok(v, op));
+                let ok = self.index.facet_match_ref(id, key, |v| field_ok_ref(v, op));
                 if *neg {
                     !ok
                 } else {
@@ -576,7 +634,7 @@ impl Engine {
         let ids = if let Some(q) = q {
             self.search(q, None, None)
         } else {
-            (0..self.index.event_count()).collect()
+            self.index.live_ids()
         };
         self.summarize(&ids)
     }
@@ -674,7 +732,7 @@ impl Engine {
 
     pub fn patterns(&self, q: &str, sort: &str) -> Result<Vec<PatternRow>> {
         let ids = if q.trim().is_empty() {
-            (0..self.index.event_count()).collect::<Vec<_>>()
+            self.index.live_ids()
         } else {
             self.query(q)?
         };
@@ -750,13 +808,27 @@ impl Engine {
         n: u32,
     ) -> Result<ContextView> {
         let id = if let Some(id) = id {
+            if self.index.is_evicted(id) {
+                anyhow::bail!("event {id} was evicted from the rolling spool");
+            }
             id
         } else {
             let file_id = file_id.ok_or_else(|| anyhow!("file_id is required"))?;
             if let Some(off) = offset {
-                self.index
-                    .find_by_offset(file_id, off)
-                    .ok_or_else(|| anyhow!("no event at offset {off}"))?
+                match self.index.find_by_offset(file_id, off) {
+                    Some(found) => found,
+                    None => {
+                        if self
+                            .index
+                            .files()
+                            .get(file_id as usize)
+                            .is_some_and(|f| off < f.min_retained_offset)
+                        {
+                            anyhow::bail!("offset {off} was evicted from the rolling spool");
+                        }
+                        anyhow::bail!("no event at offset {off}");
+                    }
+                }
             } else if let Some(line) = line {
                 self.index
                     .find_by_line(file_id, line)
@@ -765,6 +837,9 @@ impl Engine {
                 return Err(anyhow!("pass id, or file_id plus offset or line"));
             }
         };
+        if self.index.is_evicted(id) {
+            anyhow::bail!("event {id} was evicted from the rolling spool");
+        }
         let rec = self
             .index
             .record(id)
@@ -825,7 +900,7 @@ impl Engine {
 
     pub fn histogram(&self, q: &str, buckets: usize) -> Result<Histogram> {
         let ids = if q.trim().is_empty() {
-            (0..self.index.event_count()).collect::<Vec<_>>()
+            self.index.live_ids()
         } else {
             self.query(q)?
         };
@@ -1035,7 +1110,7 @@ fn facet_rank(name: &str) -> u8 {
     }
 }
 
-fn field_ok(v: &FacetValue, op: &FieldOp) -> bool {
+fn field_ok_ref(v: FacetRef<'_>, op: &FieldOp) -> bool {
     match op {
         FieldOp::Eq(expected) => v.eq_token(expected),
         FieldOp::Num(nop, rhs) => v.as_f64().is_some_and(|n| nop.test(n, *rhs)),
@@ -1144,21 +1219,22 @@ fn trim_event_lines(raw: &[u8]) -> String {
 
 fn read_lines_before(bytes: &FileBytes, offset: u64, n: usize) -> Vec<String> {
     const MAX_WINDOW: u64 = 4 * 1024 * 1024;
-    if n == 0 || offset == 0 {
+    let floor = bytes.min_retained_offset();
+    if n == 0 || offset <= floor {
         return Vec::new();
     }
     let mut window = 8 * 1024u64;
     let slice = loop {
-        let start = offset.saturating_sub(window);
+        let start = offset.saturating_sub(window).max(floor);
         let raw = bytes.read_range(start, offset);
         let trimmed = raw.strip_suffix(b"\n").unwrap_or(&raw);
         let newlines = trimmed.iter().filter(|&&b| b == b'\n').count();
-        if newlines >= n || start == 0 || window >= MAX_WINDOW {
+        if newlines >= n || start <= floor || window >= MAX_WINDOW {
             break trimmed.to_vec();
         }
         window = window.saturating_mul(2).min(MAX_WINDOW);
     };
-    if slice.is_empty() && offset <= 1 {
+    if slice.is_empty() && offset <= floor.saturating_add(1) {
         return Vec::new();
     }
     let mut lines = physical_lines(&slice);

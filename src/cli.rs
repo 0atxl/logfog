@@ -133,6 +133,9 @@ struct DiffArgs {
 struct RunArgs {
     #[arg(long)]
     name: Option<String>,
+    /// Keep existing segments when reusing a `--name` session instead of starting fresh.
+    #[arg(long)]
+    append: bool,
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     cmd: Vec<String>,
 }
@@ -157,7 +160,7 @@ pub fn run() -> Result<()> {
         Command::Mcp(common) => cmd_mcp(common),
         Command::Markdown(args) => cmd_markdown(args),
         Command::Diff(args) => cmd_diff(args),
-        Command::Run(args) => crate::run::run_command(args.name, &args.cmd),
+        Command::Run(args) => crate::run::run_command(args.name, args.append, &args.cmd),
     }
 }
 
@@ -233,7 +236,7 @@ fn cmd_diff(args: DiffArgs) -> Result<()> {
 fn load_named(name: &str) -> Result<Engine> {
     if crate::state::session_exists(name) {
         let mut engine = Engine::new();
-        engine.ingest_path(&crate::state::spool_path(name), false)?;
+        engine.ingest_session(name, false)?;
         return Ok(engine);
     }
     let mut engine = Engine::new();
@@ -330,7 +333,7 @@ fn cmd_trace(args: TraceArgs) -> Result<()> {
 
 fn cmd_ui(common: Common) -> Result<()> {
     let follow_stdin = stdin_wanted(&common) && !std::io::stdin().is_terminal();
-    let mut follow_files = if common.follow {
+    let follow_files = if common.follow {
         engine::followed_paths(&common.paths)?
     } else {
         Vec::new()
@@ -360,14 +363,16 @@ fn cmd_ui(common: Common) -> Result<()> {
     } else {
         engine::load_batch(&req)?
     };
+    let mut follow_sessions = Vec::new();
     if let Some(id) = &common.attach {
-        engine.ingest_session(id, true)?;
-        follow_files.push(crate::state::spool_path(id));
+        let file_id = engine.ingest_session(id, true)?;
+        follow_sessions.push((file_id, crate::state::session_dir(id)));
     }
     let opts = ServeOpts {
         port: common.port,
         db_path: common.db.clone().unwrap_or_else(crate::state::session_db),
         follow_files,
+        follow_sessions,
         follow_stdin,
         ssh: if common.follow {
             common.ssh.clone()

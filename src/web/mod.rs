@@ -39,6 +39,7 @@ pub struct ServeOpts {
     pub port: u16,
     pub db_path: PathBuf,
     pub follow_files: Vec<PathBuf>,
+    pub follow_sessions: Vec<(u32, PathBuf)>,
     pub follow_stdin: bool,
     pub ssh: Vec<String>,
     pub docker: Vec<String>,
@@ -73,6 +74,14 @@ pub async fn serve(engine: Engine, opts: ServeOpts) -> Result<()> {
     let engine = Arc::new(RwLock::new(engine));
     for path in opts.follow_files {
         tokio::spawn(follow::follow_path(engine.clone(), path, tx.clone()));
+    }
+    for (file_id, dir) in opts.follow_sessions {
+        tokio::spawn(follow::follow_session(
+            engine.clone(),
+            file_id,
+            dir,
+            tx.clone(),
+        ));
     }
     if opts.follow_stdin {
         tokio::spawn(follow::follow_stdin(engine.clone(), tx.clone()));

@@ -1,5 +1,7 @@
-//! `logfog run -- <cmd>` mirrors a process onto the terminal and a session spool.
+//! `logfog run [--name session] [--append] -- <cmd>` mirrors a process onto
+//! the terminal and a rolling segmented session spool.
 
+use crate::spool::{write_session_meta, RollingSpoolWriter};
 use crate::state;
 use crate::web::random_token;
 use anyhow::{anyhow, Result};
@@ -7,7 +9,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-pub fn run_command(name: Option<String>, cmd: &[String]) -> Result<()> {
+pub fn run_command(name: Option<String>, append: bool, cmd: &[String]) -> Result<()> {
     if cmd.is_empty() {
         bail_usage()?;
     }
@@ -16,21 +18,10 @@ pub fn run_command(name: Option<String>, cmd: &[String]) -> Result<()> {
         None => format!("run-{}", &random_token()?[..8]),
     };
     let dir = state::session_dir(&id);
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(
-        state::meta_path(&id),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "id": id,
-            "cmd": cmd,
-        }))?,
-    )?;
-    let spool = Arc::new(Mutex::new(SpoolFile {
-        file: std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(state::spool_path(&id))?,
-        written: 0,
-    }));
+    let fresh = !append;
+    let writer = RollingSpoolWriter::open(dir.clone(), state::retain_bytes(), fresh, false)?;
+    write_session_meta(&dir, &id, cmd, fresh)?;
+    let spool = Arc::new(Mutex::new(writer));
     eprintln!("logfog session {id}");
     eprintln!("attach with: logfog mcp --attach {id}");
     let mut child = Command::new(&cmd[0])
@@ -64,17 +55,18 @@ pub fn run_command(name: Option<String>, cmd: &[String]) -> Result<()> {
 }
 
 fn bail_usage() -> Result<()> {
-    anyhow::bail!("usage: logfog run [--name session] -- <command> [args...]")
+    anyhow::bail!("usage: logfog run [--name session] [--append] -- <command> [args...]")
 }
 
 fn copy_stream<R: std::io::Read, W: Write>(
     pipe: R,
     is_err: bool,
-    spool: Arc<Mutex<SpoolFile>>,
+    spool: Arc<Mutex<RollingSpoolWriter>>,
     mut terminal: W,
 ) {
     let mut reader = BufReader::new(pipe);
     let mut buf = Vec::new();
+    let mut record = Vec::new();
     let marker = if is_err {
         b"@@@LOGFOG-STREAM stderr\n".as_slice()
     } else {
@@ -90,31 +82,14 @@ fn copy_stream<R: std::io::Read, W: Write>(
         }
         let _ = terminal.write_all(&buf[..n]);
         let _ = terminal.flush();
-        if let Ok(mut file) = spool.lock() {
-            file.write_capped(marker);
-            file.write_capped(&buf[..n]);
-            if !buf.ends_with(b"\n") {
-                file.write_capped(b"\n");
-            }
+        record.clear();
+        record.extend_from_slice(marker);
+        record.extend_from_slice(&buf[..n]);
+        if !buf[..n].ends_with(b"\n") {
+            record.push(b'\n');
         }
-    }
-}
-
-struct SpoolFile {
-    file: std::fs::File,
-    written: u64,
-}
-
-impl SpoolFile {
-    fn write_capped(&mut self, bytes: &[u8]) {
-        let cap = state::retain_bytes();
-        if self.written >= cap || bytes.is_empty() {
-            return;
-        }
-        let room = usize::try_from(cap - self.written).unwrap_or(usize::MAX);
-        let take = bytes.len().min(room);
-        if self.file.write_all(&bytes[..take]).is_ok() {
-            self.written = self.written.saturating_add(take as u64);
+        if let Ok(mut writer) = spool.lock() {
+            let _ = writer.write_record(&record);
         }
     }
 }

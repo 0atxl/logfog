@@ -46,7 +46,20 @@ pub fn meta_path(id: &str) -> PathBuf {
 }
 
 pub fn session_exists(id: &str) -> bool {
-    meta_path(id).is_file() || spool_path(id).is_file()
+    meta_path(id).is_file()
+        || spool_path(id).is_file()
+        || crate::spool::has_segments(&session_dir(id))
+}
+
+/// Unique ephemeral directory for an in-process rolling stream spool (auto-cleaned on drop).
+pub fn ephemeral_spool_dir(prefix: &str) -> PathBuf {
+    let suffix = crate::web::random_token()
+        .map(|t| t[..8].to_string())
+        .unwrap_or_else(|_| "0".into());
+    ensure_root().join("sessions").join(sanitize(&format!(
+        "live-{prefix}-{}-{suffix}",
+        std::process::id()
+    )))
 }
 
 fn sanitize(id: &str) -> String {
