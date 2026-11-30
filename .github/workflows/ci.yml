@@ -16,12 +16,116 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Repo hygiene
+        run: |
+          if git grep -i 'mis[t]y'; then
+            echo "Found forbidden former codename in tracked files" >&2
+            exit 1
+          fi
+          BAD_TRACKED=$(git ls-files 'docs/' ':(glob)*.md' | grep -vx 'README.md' || true)
+          if [ -n "$BAD_TRACKED" ]; then
+            echo "Forbidden docs or non-README root markdown tracked in git:" >&2
+            echo "$BAD_TRACKED" >&2
+            exit 1
+          fi
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test --all-targets
+
+  mcp-conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build binary
+        run: cargo build --bin logfog
+      - name: MCP Inspector CLI conformance
+        run: |
+          set -euo pipefail
+          INSPECTOR="npx -y @modelcontextprotocol/inspector@2.17.0 --cli"
+          TARGET="target/debug/logfog mcp tests/fixtures/demo.log"
+
+          LIST_JSON=$($INSPECTOR --method tools/list --strict $TARGET)
+          node -e '
+            const data = JSON.parse(process.argv[1]);
+            const names = data.tools.map(t => t.name);
+            const expected = [
+              "logfog_summary",
+              "logfog_patterns",
+              "logfog_query",
+              "logfog_trace",
+              "logfog_context",
+              "logfog_markdown"
+            ];
+            if (JSON.stringify(names) !== JSON.stringify(expected)) {
+              throw new Error("unexpected tools: " + JSON.stringify(names));
+            }
+            for (const t of data.tools) {
+              if (!t.annotations || t.annotations.readOnlyHint !== true || t.annotations.openWorldHint !== false) {
+                throw new Error("bad annotations on " + t.name);
+              }
+            }
+          ' "$LIST_JSON"
+
+          check_ok() {
+            local json="$1" needle="$2"
+            node -e '
+              const res = JSON.parse(process.argv[1]);
+              const needle = process.argv[2];
+              if (res.isError === true) throw new Error("unexpected isError: " + process.argv[1]);
+              const text = (res.content && res.content[0] && res.content[0].text) || "";
+              if (!text.includes(needle)) throw new Error("missing " + needle + " in:\n" + text);
+            ' "$json" "$needle"
+          }
+
+          SUMMARY=$($INSPECTOR --method tools/call --tool-name logfog_summary $TARGET)
+          check_ok "$SUMMARY" "events 242"
+
+          PATTERNS=$($INSPECTOR --method tools/call --tool-name logfog_patterns --tool-args-json '{"sort":"rare","limit":5}' $TARGET)
+          check_ok "$PATTERNS" "template"
+
+          QUERY=$($INSPECTOR --method tools/call --tool-name logfog_query --tool-args-json '{"q":"level:error","limit":5}' $TARGET)
+          check_ok "$QUERY" "total=31"
+          EVENT_ID=$(node -e '
+            const text = JSON.parse(process.argv[1]).content[0].text;
+            const m = text.match(/^id=(\d+)/m);
+            if (!m) throw new Error("missing id= in:\n" + text);
+            process.stdout.write(m[1]);
+          ' "$QUERY")
+
+          TRACE=$($INSPECTOR --method tools/call --tool-name logfog_trace --tool-args-json '{"id":"tr-0"}' $TARGET)
+          check_ok "$TRACE" "trace tr-0 events=2"
+
+          CTX=$($INSPECTOR --method tools/call --tool-name logfog_context --tool-args-json "{\"id\":$EVENT_ID,\"lines\":3}" $TARGET)
+          check_ok "$CTX" "--- event"
+
+          MD=$($INSPECTOR --method tools/call --tool-name logfog_markdown --tool-args-json "{\"id\":$EVENT_ID,\"lines\":3}" $TARGET)
+          check_ok "$MD" "### context"
+
+          # Inspector CLI exits with code 5 specifically when a tool returns isError:true
+          # (as opposed to a JSON-RPC protocol error).
+          set +e
+          INVALID=$($INSPECTOR --method tools/call --tool-name logfog_query --tool-args-json '{"q":"status:>=notanum"}' $TARGET 2>&1)
+          RC=$?
+          set -e
+          if [ "$RC" -ne 5 ]; then
+            echo "expected inspector exit code 5 (tool_is_error), got $RC: $INVALID" >&2
+            exit 1
+          fi
+          case "$INVALID" in
+            *tool_is_error*) ;;
+            *)
+              echo "expected tool_is_error in output, got: $INVALID" >&2
+              exit 1
+              ;;
+          esac
 
   msrv:
     runs-on: ubuntu-latest
