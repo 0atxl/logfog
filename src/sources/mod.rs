@@ -113,28 +113,25 @@ fn literal_root(pattern: &str) -> &str {
 
 fn glob_regex(pattern: &str) -> Result<Regex> {
     let mut out = String::from("^");
-    let p = pattern.as_bytes();
-    let mut i = 0;
-    while i < p.len() {
-        if p[i] == b'*' && i + 1 < p.len() && p[i + 1] == b'*' {
-            i += 2;
-            if i < p.len() && p[i] == b'/' {
-                i += 1;
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '*' && chars.peek() == Some(&'*') {
+            chars.next();
+            if chars.peek() == Some(&'/') {
+                chars.next();
             }
             out.push_str("(?:.*/)?");
             continue;
         }
-        match p[i] {
-            b'*' => out.push_str("[^/]*"),
-            b'?' => out.push_str("[^/]"),
-            c @ (b'.' | b'+' | b'(' | b')' | b'|' | b'^' | b'$' | b'{' | b'}' | b'[' | b']'
-            | b'\\') => {
+        match c {
+            '*' => out.push_str("[^/]*"),
+            '?' => out.push_str("[^/]"),
+            '.' | '+' | '(' | ')' | '|' | '^' | '$' | '{' | '}' | '[' | ']' | '\\' => {
                 out.push('\\');
-                out.push(c as char);
+                out.push(c);
             }
-            c => out.push(c as char),
+            other => out.push(other),
         }
-        i += 1;
     }
     out.push('$');
     Regex::new(&out).with_context(|| format!("bad glob {pattern}"))
@@ -144,7 +141,11 @@ pub fn parse_ssh_spec(spec: &str) -> Result<(String, String)> {
     let (target, path) = spec
         .split_once(':')
         .ok_or_else(|| anyhow!("ssh spec must look like user@host:/absolute/path"))?;
-    if target.is_empty() || target.contains([' ', '\'']) {
+    if target.is_empty()
+        || target
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\'')
+    {
         bail!("ssh target must look like user@host");
     }
     reject_ssh_target(target)?;
@@ -211,12 +212,21 @@ pub fn ssh_host(spec: &str) -> Result<String> {
 
 fn validate_remote_path(path: &str) -> Result<()> {
     if path.chars().any(|c| {
-        matches!(
-            c,
-            ';' | '&' | '|' | '$' | '`' | '(' | ')' | '<' | '>' | '\n' | '\r' | '\'' | '"' | '\\'
-        )
+        c.is_control()
+            || matches!(
+                c,
+                ';' | '&' | '|' | '$' | '`' | '(' | ')' | '<' | '>' | '\'' | '"' | '\\'
+            )
     }) {
         bail!("remote path contains unsupported shell characters");
+    }
+    let is_glob = path.chars().any(|c| matches!(c, '*' | '?' | '['));
+    if is_glob
+        && path
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '~' | '#' | '{' | '}' | '!'))
+    {
+        bail!("remote glob contains unsupported whitespace or shell expansion characters");
     }
     Ok(())
 }
@@ -270,6 +280,7 @@ pub fn split_marked(buf: &[u8], fallback: &str) -> Vec<(String, Vec<u8>)> {
 
 pub fn validate_container(name: &str) -> Result<()> {
     if name.is_empty()
+        || name.starts_with('-')
         || !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':'))
@@ -283,7 +294,7 @@ pub fn read_docker(container: &str, tail: usize) -> Result<Vec<u8>> {
     validate_container(container)?;
     let tail = tail.to_string();
     let out = Command::new("docker")
-        .args(["logs", "--timestamps", "--tail", &tail, container])
+        .args(["logs", "--timestamps", "--tail", &tail, "--", container])
         .output()
         .context("failed to spawn docker")?;
     if !out.status.success() {
@@ -295,6 +306,7 @@ pub fn read_docker(container: &str, tail: usize) -> Result<Vec<u8>> {
 
 pub fn validate_unit(unit: &str) -> Result<()> {
     if unit.is_empty()
+        || unit.starts_with('-')
         || !unit
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@' | ':' | '\\'))
@@ -337,6 +349,7 @@ pub fn docker_follow_args(container: &str, tail: usize) -> Result<Vec<String>> {
         "--tail".into(),
         tail.to_string(),
         "-f".into(),
+        "--".into(),
         container.to_string(),
     ])
 }
@@ -408,5 +421,40 @@ mod tests {
         let hits = expand_input(&pattern).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].ends_with("app.jsonl"));
+    }
+
+    #[test]
+    fn rejects_leading_dash_in_docker_and_journald() {
+        assert!(validate_container("-bad").is_err());
+        assert!(validate_container("--help").is_err());
+        assert!(validate_container("api-1").is_ok());
+        assert!(validate_unit("-u").is_err());
+        assert!(validate_unit("--boot").is_err());
+        assert!(validate_unit("app.service").is_ok());
+        let args = docker_follow_args("api", 100).unwrap();
+        let dash = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(args[dash + 1], "api");
+    }
+
+    #[test]
+    fn rejects_whitespace_and_metachars_in_ssh_globs() {
+        assert!(parse_ssh_spec("alice@host:/var/log/* /etc/passwd").is_err());
+        assert!(parse_ssh_spec("alice@host:/var/log/*#comment").is_err());
+        assert!(parse_ssh_spec("alice@host:/var/log/*.{log,txt}").is_err());
+        assert!(parse_ssh_spec("alice\t@host:/var/log/app.log").is_err());
+        // Literal paths with spaces remain valid because they are single-quoted.
+        assert!(parse_ssh_spec("alice@host:/var/log/my app.log").is_ok());
+    }
+
+    #[test]
+    fn glob_supports_utf8_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("café");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("app.log"), b"INFO ok\n").unwrap();
+        let pattern = format!("{}/café/*.log", dir.path().display());
+        let hits = expand_input(&pattern).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].ends_with("app.log"));
     }
 }

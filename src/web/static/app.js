@@ -65,7 +65,12 @@ function setTab(tab) {
 
 async function reload() {
   state.q = qInput.value.trim();
-  await Promise.all([loadSummary(), loadFacets(), loadHist(), loadWindow(true), loadBookmarks()]);
+  await Promise.all([
+    loadSummary().then(loadBookmarks),
+    loadFacets(),
+    loadHist(),
+    loadWindow(true),
+  ]);
   if (state.tab === "patterns") await loadPatterns();
 }
 
@@ -79,11 +84,12 @@ async function loadSummary() {
   const ratio = data.payload_bytes
     ? `index ${(100 * data.index_bytes / data.payload_bytes).toFixed(2)}% of payload`
     : "";
+  const sources = (data.sources || []).slice(0, 4).map(escapeHtml).join(", ");
   document.getElementById("stats").innerHTML =
     `<span><b>${data.total.toLocaleString()}</b> events</span>` +
     `<span>${span}</span>` +
     `<span><b>${err.toLocaleString()}</b> errors</span>` +
-    `<span>${(data.sources || []).slice(0, 4).join(", ")}</span>` +
+    `<span>${sources}</span>` +
     `<span>${ratio}</span>` +
     `<span class="marks" id="marks"></span>`;
 }
@@ -349,6 +355,7 @@ async function loadPatterns() {
   const root = document.getElementById("patterns-view");
   root.innerHTML = `<div class="sortbar">Sort
     <button type="button" id="sort-count" class="${state.sort === "count" ? "on" : ""}">count</button>
+    <button type="button" id="sort-spike" class="${state.sort === "spike" ? "on" : ""}">spike</button>
     <button type="button" id="sort-rare" class="${state.sort === "rare" ? "on" : ""}">rarest</button>
   </div>`;
   document.getElementById("sort-count").onclick = () => { state.sort = "count"; loadPatterns(); };
@@ -426,9 +433,25 @@ async function loadBookmarks() {
   marks.appendChild(save);
 }
 
+let liveTimer = 0;
+function scheduleLiveRefresh() {
+  if (liveTimer) return;
+  liveTimer = setTimeout(() => {
+    liveTimer = 0;
+    if (!state.live) return;
+    loadSummary().then(loadBookmarks);
+    loadHist();
+    if (scroller.scrollTop < 40) loadWindow(true);
+  }, 250);
+}
+
 function toggleLive() {
   state.live = !state.live;
   document.getElementById("live").classList.toggle("on", state.live);
+  if (liveTimer) {
+    clearTimeout(liveTimer);
+    liveTimer = 0;
+  }
   if (state.es) {
     state.es.close();
     state.es = null;
@@ -437,9 +460,7 @@ function toggleLive() {
   state.es = new EventSource("/api/stream");
   state.es.onmessage = () => {
     if (!state.live) return;
-    loadSummary();
-    loadHist();
-    if (scroller.scrollTop < 40) loadWindow(true);
+    scheduleLiveRefresh();
   };
 }
 

@@ -16,6 +16,9 @@ fn access_re() -> &'static Regex {
 }
 
 pub fn parse_access(line: &str) -> Option<ParsedEvent> {
+    if !line.contains(" [") || !line.contains("] \"") {
+        return None;
+    }
     let caps = access_re().captures(line)?;
     let ip = caps.get(1)?.as_str();
     let ts = crate::timeutil::parse_time_str(caps.get(2)?.as_str()).unwrap_or(0);

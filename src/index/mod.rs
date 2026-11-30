@@ -189,9 +189,8 @@ impl FileBytes {
             Self::Map(m) => m[start as usize..end as usize].to_vec(),
             Self::Buf(b) => b[start as usize..end as usize].to_vec(),
             Self::Spool(file, _) => {
-                use std::os::unix::fs::FileExt;
                 let mut buf = vec![0u8; (end - start) as usize];
-                match file.read_at(&mut buf, start) {
+                match read_file_at(file, &mut buf, start) {
                     Ok(n) => {
                         buf.truncate(n);
                         buf
@@ -647,4 +646,38 @@ fn facet_rank(name: &str) -> u8 {
         "method" => 5,
         _ => 9,
     }
+}
+
+pub(crate) fn read_file_at(
+    file: &std::fs::File,
+    mut buf: &mut [u8],
+    mut offset: u64,
+) -> std::io::Result<usize> {
+    let mut total = 0;
+    while !buf.is_empty() {
+        #[cfg(unix)]
+        let n = {
+            use std::os::unix::fs::FileExt;
+            file.read_at(buf, offset)?
+        };
+        #[cfg(windows)]
+        let n = {
+            use std::os::windows::fs::FileExt;
+            file.seek_read(buf, offset)?
+        };
+        #[cfg(not(any(unix, windows)))]
+        let n = {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut handle = file.try_clone()?;
+            handle.seek(SeekFrom::Start(offset))?;
+            handle.read(buf)?
+        };
+        if n == 0 {
+            break;
+        }
+        total += n;
+        offset = offset.saturating_add(n as u64);
+        buf = &mut buf[n..];
+    }
+    Ok(total)
 }

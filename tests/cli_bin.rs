@@ -185,3 +185,37 @@ fn mcp_without_paths_does_not_consume_stdin_as_logs() {
     drop(stdin);
     let _ = child.wait();
 }
+
+#[test]
+fn utf8_plain_text_and_logfmt_do_not_panic_or_corrupt() {
+    let out = bin()
+        .args(["query", "--json", "", "-"])
+        .write_stdin("hello world caé boom\nlevel=error msg=\"café down\"\n")
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&out.get_output().stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(parsed["total"], 2);
+    let msgs: Vec<&str> = parsed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["message"].as_str())
+        .collect();
+    assert!(msgs.contains(&"café down"), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("caé")), "{msgs:?}");
+}
+
+#[test]
+fn rejects_leading_dash_docker_and_journald() {
+    let docker = bin().args(["summary", "--docker=-bad"]).assert().failure();
+    let stderr = String::from_utf8_lossy(&docker.get_output().stderr);
+    assert!(stderr.contains("unsupported container"), "{stderr}");
+
+    let journal = bin()
+        .args(["summary", "--journald=-bad"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&journal.get_output().stderr);
+    assert!(stderr.contains("unsupported journald unit"), "{stderr}");
+}

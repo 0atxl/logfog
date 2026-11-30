@@ -133,17 +133,17 @@ pub async fn serve(engine: Engine, opts: ServeOpts) -> Result<()> {
         ));
     }
     let session = Arc::new(SessionStore::open(&opts.db_path)?);
-    let token = random_token();
+    let token = random_token()?;
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, opts.port)).await?;
+    let addr = listener.local_addr()?;
     let state = AppState {
         engine,
         session,
         tx,
         token: token.clone(),
-        port: opts.port,
+        port: addr.port(),
     };
     let app = router(state);
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, opts.port)).await?;
-    let addr = listener.local_addr()?;
     eprintln!("LogFog explorer at http://{addr}/?token={token}");
     axum::serve(listener, app).await?;
     Ok(())
@@ -433,11 +433,8 @@ fn token_from(req: &Request<axum::body::Body>) -> Option<String> {
     })
 }
 
-pub fn random_token() -> String {
+pub fn random_token() -> Result<String> {
     let mut buf = [0u8; 16];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let _ = file.read_exact(&mut buf);
-    }
-    buf.iter().map(|byte| format!("{byte:02x}")).collect()
+    getrandom::fill(&mut buf).map_err(|err| anyhow::anyhow!("os randomness failed: {err}"))?;
+    Ok(buf.iter().map(|byte| format!("{byte:02x}")).collect())
 }

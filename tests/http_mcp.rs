@@ -151,6 +151,36 @@ async fn http_endpoints() {
 
     let listed = get_json(&app, "/api/bookmarks").await;
     assert_eq!(listed.as_array().unwrap()[0]["label"], "errors");
+
+    let app_js_res = app.clone().oneshot(authed("/app.js")).await.unwrap();
+    assert_eq!(app_js_res.status(), StatusCode::OK);
+    let app_js = String::from_utf8(
+        app_js_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        app_js.contains(r#"id="sort-spike""#),
+        "Patterns tab must render sort-spike button"
+    );
+    assert!(
+        app_js.contains(".map(escapeHtml)"),
+        "loadSummary must escape sources"
+    );
+}
+
+#[test]
+fn random_token_is_nonzero_and_unique() {
+    let a = logfog::web::random_token().unwrap();
+    let b = logfog::web::random_token().unwrap();
+    assert_eq!(a.len(), 32);
+    assert_ne!(a, "00000000000000000000000000000000");
+    assert_ne!(a, b);
 }
 
 #[test]

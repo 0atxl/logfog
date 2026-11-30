@@ -98,6 +98,8 @@ level:error service:api status:>=500 -service:healthcheck "timeout" /disk full/ 
 
 `http://127.0.0.1:7474`
 
+> The browser explorer is in maintenance mode (bug and security fixes only) while core agent/CLI/MCP milestones land.
+
 - Stacked INFO / WARN / ERROR histogram. Drag across it to brush a time window. The chart itself stays on the text query so the brush does not collapse the range.
 - Facet sidebar with discovered fields and top counts. `+` includes a value, `–` excludes it.
 - Virtualized table. The server pages with `offset` and `limit`.

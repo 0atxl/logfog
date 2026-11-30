@@ -97,11 +97,19 @@ fn parse_pairs(line: &str) -> Option<Vec<(String, FacetValue)>> {
             let mut val = String::new();
             while i < b.len() && b[i] != b'"' {
                 if b[i] == b'\\' && i + 1 < b.len() {
-                    val.push(b[i + 1] as char);
-                    i += 2;
-                } else {
-                    val.push(b[i] as char);
                     i += 1;
+                    let ch = line[i..].chars().next()?;
+                    match ch {
+                        'n' => val.push('\n'),
+                        'r' => val.push('\r'),
+                        't' => val.push('\t'),
+                        other => val.push(other),
+                    }
+                    i += ch.len_utf8();
+                } else {
+                    let ch = line[i..].chars().next()?;
+                    val.push(ch);
+                    i += ch.len_utf8();
                 }
             }
             if i >= b.len() || b[i] != b'"' {
@@ -201,5 +209,11 @@ mod tests {
             .facets
             .iter()
             .any(|(k, v)| k == "status" && matches!(v, FacetValue::Int(500))));
+    }
+
+    #[test]
+    fn quoted_utf8_preserved() {
+        let ev = parse_logfmt_line(r#"level=error msg="café down 日本語""#).unwrap();
+        assert_eq!(ev.message, "café down 日本語");
     }
 }

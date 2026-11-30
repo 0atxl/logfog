@@ -11,7 +11,10 @@ pub fn run_command(name: Option<String>, cmd: &[String]) -> Result<()> {
     if cmd.is_empty() {
         bail_usage()?;
     }
-    let id = name.unwrap_or_else(|| format!("run-{}", &random_token()[..8]));
+    let id = match name {
+        Some(n) => n,
+        None => format!("run-{}", &random_token()?[..8]),
+    };
     let dir = state::session_dir(&id);
     std::fs::create_dir_all(&dir)?;
     std::fs::write(

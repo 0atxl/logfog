@@ -41,10 +41,11 @@ pub fn strip_ansi(input: &str) -> String {
             }
             continue;
         }
-        // Other ESC sequences: drop ESC and the next byte.
+        // Other ESC sequences: drop ESC and the next UTF-8 character safely.
         i += 1;
         if i < bytes.len() {
-            i += 1;
+            let step = input[i..].chars().next().map_or(1, char::len_utf8);
+            i += step;
         }
     }
     out
@@ -58,5 +59,11 @@ mod tests {
     fn strips_color() {
         let s = strip_ansi("\u{1b}[31mERROR\u{1b}[0m boom");
         assert_eq!(s, "ERROR boom");
+    }
+
+    #[test]
+    fn does_not_panic_on_esc_before_multibyte_utf8() {
+        let s = strip_ansi("ok \u{1b}é tail");
+        assert_eq!(s, "ok  tail");
     }
 }

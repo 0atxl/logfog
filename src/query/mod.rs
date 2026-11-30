@@ -282,15 +282,22 @@ fn parse_quoted(input: &str, start: usize) -> Result<(String, usize)> {
     let mut out = String::new();
     while i < b.len() {
         if b[i] == b'\\' && i + 1 < b.len() {
-            out.push(b[i + 1] as char);
-            i += 2;
+            i += 1;
+            let Some(ch) = input[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
             continue;
         }
         if b[i] == b'"' {
             return Ok((out, i + 1));
         }
-        out.push(b[i] as char);
-        i += 1;
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
     }
     Err(anyhow!("unterminated quote"))
 }
@@ -301,14 +308,17 @@ fn parse_regex_lit(input: &str, start: usize) -> Result<(String, String, usize)>
     let mut pat = String::new();
     while i < b.len() {
         if b[i] == b'\\' && i + 1 < b.len() {
-            let n = b[i + 1];
-            if n == b'/' {
+            i += 1;
+            let Some(ch) = input[i..].chars().next() else {
+                break;
+            };
+            if ch == '/' {
                 pat.push('/');
             } else {
                 pat.push('\\');
-                pat.push(n as char);
+                pat.push(ch);
             }
-            i += 2;
+            i += ch.len_utf8();
             continue;
         }
         if b[i] == b'/' {
@@ -319,8 +329,11 @@ fn parse_regex_lit(input: &str, start: usize) -> Result<(String, String, usize)>
             }
             return Ok((pat, input[flag_start..i].to_string(), i));
         }
-        pat.push(b[i] as char);
-        i += 1;
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        pat.push(ch);
+        i += ch.len_utf8();
     }
     Err(anyhow!("unterminated regex"))
 }
@@ -337,5 +350,19 @@ mod tests {
         )
         .unwrap();
         assert!(q.preds.len() >= 6);
+    }
+
+    #[test]
+    fn preserves_utf8_in_quoted_and_regex() {
+        let q = parse(r#""café" /日本語/i"#, 1_000_000_000_000).unwrap();
+        assert_eq!(q.preds.len(), 2);
+        match &q.preds[0] {
+            Pred::Text { needle, .. } => assert_eq!(needle, "café"),
+            other => panic!("expected text pred, got {other:?}"),
+        }
+        match &q.preds[1] {
+            Pred::Regex { re, .. } => assert!(re.is_match("テスト日本語テスト")),
+            other => panic!("expected regex pred, got {other:?}"),
+        }
     }
 }

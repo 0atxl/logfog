@@ -1023,6 +1023,7 @@ dependencies = [
  "dirs",
  "flate2",
  "futures",
+ "getrandom 0.4.3",
  "http-body-util",
  "humantime",
  "memchr",
