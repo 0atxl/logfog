@@ -121,28 +121,32 @@ Context accepts `id`, or `file_id` plus `offset` or `line`, and `n` (default 20)
 | Command | What it prints |
 | --- | --- |
 | `summary` | Totals, span, severity, top error templates, anomaly lines. `--json` for the struct. |
-| `patterns` | Templates. `--sort count\|spike`, `--level`, `--service`. |
+| `patterns` | Templates. `--sort count\|spike\|rare`, `--level`, `--service`. |
 | `query <EXPR>` | Matching lines. `--json` includes the page metadata. |
 | `trace <ID>` | Chronological events for that trace, request, span, or correlation id. |
+| `markdown` | Markdown packet (`--id` or `--file` + `--line`/`--offset`) with stack, context, and trace. |
+| `diff <A> <B>` | Compare template counts between two files or `run` sessions. |
+| `run` | Mirror a child process to the terminal and spool a named session for `--attach`. |
 | `ui` | Loopback explorer. This is the default when the first argument is a path. |
 | `tui` | Full-screen list. |
 | `mcp` | JSON-RPC MCP server. Logs go to stderr; stdout is the protocol. |
 
-Every command accepts `--json` where it prints data. `summary` and `patterns` also honor `-q`.
+Every command accepts `--json` where it prints data. `summary` and `patterns` also honor `-q`. `--attach <session>` works across `mcp`, `ui`, `summary`, `patterns`, `query`, `trace`, `markdown`, and `tui`.
 
 ## MCP
 
-Tools, all read-only:
+Tools, all read-only (`readOnlyHint: true`, `openWorldHint: false`):
 
 | Tool | Budget |
 | --- | --- |
 | `logfog_summary` | Under 500 tokens: totals, span, severity, top 10 error templates, anomaly windows. |
-| `logfog_patterns` | Templates filtered by `level`, `service`, or `q`. Sort `count` or `spike`. |
-| `logfog_query` | Facet, regex, and time queries. Deduped, hard line cap and `token_budget` (default 2000). |
+| `logfog_patterns` | Templates filtered by `level`, `service`, or `q`. Sort `count`, `spike`, or `rare`. |
+| `logfog_query` | Facet, regex, and time queries. Deduped, hard line cap and `token_budget` (default 2000). Each row includes `id`, `file`, `line`, `offset`. |
 | `logfog_trace` | Chronological cross-service lifecycle for one id. |
-| `logfog_context` | ±N lines and the folded stack for an event id, or `file_id` plus `line` or `offset`. |
+| `logfog_context` | ±N lines and the folded stack for an event `id`, or `file_id` plus `line` or `offset`. |
+| `logfog_markdown` | Markdown packet for one event `id`: stack, ±N context lines, and correlated trace. |
 
-The server speaks JSON-RPC 2.0 on stdio, with `Content-Length` framing and newline-delimited JSON.
+The server speaks newline-delimited JSON-RPC 2.0 on stdio, supporting both modern MCP `2026-07-28` (`server/discover` and per-request `_meta`) and legacy `initialize` clients (`2025-11-25`, `2025-06-18`, `2024-11-05`). Tool failures return `isError: true` results rather than protocol errors.
 
 ### Cursor
 

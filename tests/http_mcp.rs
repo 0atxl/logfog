@@ -2,13 +2,14 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use logfog::engine::Engine;
-use logfog::mcp::{self, encode_message};
+use logfog::mcp;
 use logfog::session::SessionStore;
 use logfog::types::estimate_tokens;
 use logfog::web::{router, AppState};
 use serde_json::{json, Value};
 use std::sync::{Arc, RwLock};
 use tempfile::tempdir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast;
 use tower::ServiceExt;
 
@@ -179,42 +180,146 @@ fn random_token_is_nonzero_and_unique() {
     assert_ne!(a, b);
 }
 
-#[test]
-fn mcp_jsonrpc_round_trip() {
+fn modern_meta(version: &str) -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientInfo": { "name": "test-client", "version": "0.1" },
+        "io.modelcontextprotocol/clientCapabilities": {}
+    })
+}
+
+async fn send_recv(
+    writer: &mut tokio::io::DuplexStream,
+    reader: &mut BufReader<tokio::io::DuplexStream>,
+    msg: Value,
+) -> Value {
+    let mut line = serde_json::to_string(&msg).unwrap();
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await.unwrap();
+    writer.flush().await.unwrap();
+    let mut buf = String::new();
+    reader.read_line(&mut buf).await.unwrap();
+    assert!(
+        !buf.to_ascii_lowercase().contains("content-length"),
+        "stdio must be newline JSON, got {buf}"
+    );
+    serde_json::from_str(buf.trim()).expect(&buf)
+}
+
+#[tokio::test]
+async fn mcp_modern_2026_07_28_round_trip() {
     let mut engine = Engine::new();
     engine.ingest_path(&fixture("query.log"), false).unwrap();
+    let shared = Arc::new(RwLock::new(engine));
 
-    let init = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}
-    });
-    let init_resp = mcp::handle_message(&engine, &init).unwrap();
-    assert_eq!(init_resp["result"]["serverInfo"]["name"], "logfog");
+    let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+    let (server_tx, client_rx) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(mcp::serve_io(shared, (server_rx, server_tx)));
+    let mut reader = BufReader::new(client_rx);
 
-    let listed = mcp::handle_message(
-        &engine,
-        &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+    let discover = send_recv(
+        &mut client_tx,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": { "_meta": modern_meta("2026-07-28") }
+        }),
     )
-    .unwrap();
-    let names: Vec<&str> = listed["result"]["tools"]
+    .await;
+    assert_eq!(discover["result"]["resultType"], "complete");
+    let supported = discover["result"]["supportedVersions"].as_array().unwrap();
+    assert!(supported.iter().any(|v| v == "2026-07-28"), "{discover}");
+    assert!(supported.iter().any(|v| v == "2025-06-18"), "{discover}");
+    assert!(supported.iter().any(|v| v == "2024-11-05"), "{discover}");
+    assert!(discover["result"]["ttlMs"].as_u64().is_some(), "{discover}");
+    assert!(discover["result"]["cacheScope"].is_string(), "{discover}");
+    assert_eq!(
+        discover["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "logfog"
+    );
+
+    // Unsupported version must return -32022 with data.supported.
+    let bad_ver = send_recv(
+        &mut client_tx,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": { "_meta": modern_meta("1900-01-01") }
+        }),
+    )
+    .await;
+    assert_eq!(bad_ver["error"]["code"], -32022, "{bad_ver}");
+    assert!(bad_ver["error"]["data"]["supported"]
         .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    for tool in [
-        "logfog_summary",
-        "logfog_patterns",
-        "logfog_query",
-        "logfog_trace",
-        "logfog_context",
-    ] {
-        assert!(names.contains(&tool), "{names:?}");
+        .is_some_and(|a| !a.is_empty()));
+
+    let listed1 = send_recv(
+        &mut client_tx,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/list",
+            "params": { "_meta": modern_meta("2026-07-28") }
+        }),
+    )
+    .await;
+    let listed2 = send_recv(
+        &mut client_tx,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/list",
+            "params": { "_meta": modern_meta("2026-07-28") }
+        }),
+    )
+    .await;
+    assert_eq!(listed1["result"]["resultType"], "complete");
+    assert!(listed1["result"]["ttlMs"].as_u64().is_some());
+    assert!(listed1["result"]["cacheScope"].is_string());
+    let tools1 = listed1["result"]["tools"].as_array().unwrap();
+    let tools2 = listed2["result"]["tools"].as_array().unwrap();
+    let names1: Vec<&str> = tools1.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    let names2: Vec<&str> = tools2.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names1, names2, "tools/list order must be deterministic");
+    assert_eq!(
+        names1,
+        vec![
+            "logfog_summary",
+            "logfog_patterns",
+            "logfog_query",
+            "logfog_trace",
+            "logfog_context",
+            "logfog_markdown",
+        ]
+    );
+    for tool in tools1 {
+        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+        assert_eq!(tool["annotations"]["openWorldHint"], false, "{tool}");
     }
 
-    let summary = call(&engine, "logfog_summary", json!({}));
+    let summary = send_recv(
+        &mut client_tx,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "_meta": modern_meta("2026-07-28"),
+                "name": "logfog_summary",
+                "arguments": {}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(summary["result"]["resultType"], "complete");
+    assert_eq!(summary["result"]["isError"], false);
     let text = summary["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
         estimate_tokens(text) < 500,
@@ -224,50 +329,85 @@ fn mcp_jsonrpc_round_trip() {
     assert!(text.contains("events"));
     assert!(text.contains("top_error_templates"));
 
-    let query = call(
-        &engine,
-        "logfog_query",
-        json!({"q": "level:error status:>=500", "limit": 20, "token_budget": 800}),
-    );
+    let query = send_recv(
+        &mut client_tx,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "_meta": modern_meta("2026-07-28"),
+                "name": "logfog_query",
+                "arguments": {"q": "level:error status:>=500", "limit": 20, "token_budget": 800}
+            }
+        }),
+    )
+    .await;
     let qtext = query["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(qtext.contains("total=2"));
-    assert!(qtext.contains("disk full"));
+    assert!(qtext.contains("total=2"), "{qtext}");
+    assert!(qtext.contains("id="), "query row must include id: {qtext}");
+    assert!(qtext.contains("disk full"), "{qtext}");
 
-    let trace = call(&engine, "logfog_trace", json!({"id": "r1"}));
-    let ttext = trace["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(ttext.contains("timeout talking"));
-
-    let ctx = call(
-        &engine,
-        "logfog_context",
-        json!({"file_id": 0, "offset": 0, "lines": 5}),
-    );
-    let ctext = ctx["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(ctext.contains("message"));
-    assert!(ctext.contains("--- event"));
-
-    let note = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
-    assert!(mcp::handle_message(&engine, &note).is_none());
-
-    let frame = encode_message(&init);
-    let text = String::from_utf8(frame.clone()).unwrap();
-    assert!(text.ends_with('\n'));
-    assert!(!text.to_ascii_lowercase().contains("content-length"));
-    let mut cursor = std::io::Cursor::new(frame);
-    let body = mcp::read_message(&mut cursor).unwrap().unwrap();
-    let parsed: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(parsed["method"], "initialize");
-}
-
-fn call(engine: &Engine, name: &str, arguments: Value) -> Value {
-    mcp::handle_message(
-        engine,
-        &json!({
+    let invalid = send_recv(
+        &mut client_tx,
+        &mut reader,
+        json!({
             "jsonrpc": "2.0",
             "id": 7,
             "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}
+            "params": {
+                "_meta": modern_meta("2026-07-28"),
+                "name": "logfog_query",
+                "arguments": {"q": "status:>=notanum"}
+            }
         }),
     )
-    .unwrap()
+    .await;
+    assert!(
+        invalid.get("error").is_none(),
+        "tool failure must not be JSON-RPC error: {invalid}"
+    );
+    assert_eq!(invalid["result"]["isError"], true, "{invalid}");
+
+    let trace = send_recv(
+        &mut client_tx,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "_meta": modern_meta("2026-07-28"),
+                "name": "logfog_trace",
+                "arguments": {"id": "r1"}
+            }
+        }),
+    )
+    .await;
+    assert!(trace["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("timeout talking"));
+
+    let ctx = send_recv(
+        &mut client_tx,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "_meta": modern_meta("2026-07-28"),
+                "name": "logfog_context",
+                "arguments": {"file_id": 0, "offset": 0, "lines": 5}
+            }
+        }),
+    )
+    .await;
+    let ctext = ctx["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(ctext.contains("message") && ctext.contains("--- event"));
+
+    drop(client_tx);
+    server.await.unwrap().unwrap();
 }

@@ -33,6 +33,7 @@ memchr = "2"
 memmap2 = "0.9"
 notify = "6"
 regex = "1"
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
@@ -46,6 +47,7 @@ ratatui = "0.28"
 assert_cmd = "2"
 flate2 = "1"
 http-body-util = "0.1"
+rmcp = { version = "3.12", default-features = false, features = ["client", "transport-child-process"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 zstd = "0.13"

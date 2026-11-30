@@ -164,15 +164,29 @@ pub fn run() -> Result<()> {
 fn cmd_mcp(common: Common) -> Result<()> {
     let (engine, attached) = load_common_with_attach(&common, false, true)?;
     let engine = std::sync::Arc::new(std::sync::RwLock::new(engine));
-    if let Some(file_id) = attached {
-        let shared = engine.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            let mut guard = shared.write().unwrap_or_else(|err| err.into_inner());
-            let _ = guard.poll_file(file_id);
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async move {
+        let poller = attached.map(|file_id| {
+            let shared = engine.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(200));
+                loop {
+                    ticker.tick().await;
+                    let shared = shared.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let mut guard = shared.write().unwrap_or_else(|err| err.into_inner());
+                        let _ = guard.poll_file(file_id);
+                    })
+                    .await;
+                }
+            })
         });
-    }
-    mcp::serve(engine)
+        let res = mcp::serve_async(engine).await;
+        if let Some(handle) = poller {
+            handle.abort();
+        }
+        res
+    })
 }
 
 fn cmd_markdown(args: MarkdownArgs) -> Result<()> {

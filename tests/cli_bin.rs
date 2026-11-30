@@ -89,8 +89,183 @@ fn exchange(
     serde_json::from_str(buf.trim()).expect(&buf)
 }
 
+fn modern_meta(version: &str) -> serde_json::Value {
+    serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientInfo": { "name": "cli-test", "version": "0.1" },
+        "io.modelcontextprotocol/clientCapabilities": {}
+    })
+}
+
 #[test]
-fn mcp_stdio_handshake_and_tools() {
+fn mcp_stdio_modern_2026_07_28_discover_and_all_tools() {
+    let log = fixture("demo.log");
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("logfog"))
+        .args(["mcp", log.to_str().unwrap()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+
+    let discover = exchange(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": { "_meta": modern_meta("2026-07-28") }
+        }),
+    );
+    assert_eq!(discover["result"]["resultType"], "complete", "{discover}");
+    assert!(discover["result"]["supportedVersions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "2026-07-28"));
+
+    let bad_ver = exchange(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": { "_meta": modern_meta("1900-01-01") }
+        }),
+    );
+    assert_eq!(bad_ver["error"]["code"], -32022, "{bad_ver}");
+    assert!(bad_ver["error"]["data"]["supported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "2026-07-28"));
+
+    let listed = exchange(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/list",
+            "params": { "_meta": modern_meta("2026-07-28") }
+        }),
+    );
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 6);
+
+    // Call every tool in modern mode.
+    let summary = exchange(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "_meta": modern_meta("2026-07-28"), "name": "logfog_summary", "arguments": {} }
+        }),
+    );
+    assert_eq!(summary["result"]["isError"], false, "{summary}");
+
+    let patterns = exchange(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "_meta": modern_meta("2026-07-28"), "name": "logfog_patterns", "arguments": {"sort": "rare", "limit": 5} }
+        }),
+    );
+    assert_eq!(patterns["result"]["isError"], false, "{patterns}");
+
+    let query = exchange(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "_meta": modern_meta("2026-07-28"), "name": "logfog_query", "arguments": {"q": "level:error", "limit": 3} }
+        }),
+    );
+    assert_eq!(query["result"]["isError"], false, "{query}");
+    let qtext = query["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(qtext.contains("id="), "{qtext}");
+    // Extract first returned id and follow up with logfog_context and logfog_markdown.
+    let first_id: u64 = qtext
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("id=")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|num| num.parse().ok())
+        })
+        .expect("id= in logfog_query output");
+
+    let trace = exchange(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "_meta": modern_meta("2026-07-28"), "name": "logfog_trace", "arguments": {"id": "tr-28"} }
+        }),
+    );
+    assert_eq!(trace["result"]["isError"], false, "{trace}");
+
+    let ctx = exchange(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "_meta": modern_meta("2026-07-28"), "name": "logfog_context", "arguments": {"id": first_id, "lines": 5} }
+        }),
+    );
+    assert_eq!(ctx["result"]["isError"], false, "{ctx}");
+
+    let md = exchange(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "_meta": modern_meta("2026-07-28"), "name": "logfog_markdown", "arguments": {"id": first_id, "lines": 5} }
+        }),
+    );
+    assert_eq!(md["result"]["isError"], false, "{md}");
+    assert!(md["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("### context"));
+
+    // Invalid query returns isError: true (not a JSON-RPC error).
+    let bad_query = exchange(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "_meta": modern_meta("2026-07-28"), "name": "logfog_query", "arguments": {"q": "status:>=bad"} }
+        }),
+    );
+    assert!(bad_query.get("error").is_none(), "{bad_query}");
+    assert_eq!(bad_query["result"]["isError"], true, "{bad_query}");
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "mcp exited with {status}");
+}
+
+#[test]
+fn mcp_stdio_legacy_handshake_and_tools() {
     let log = fixture("query.log");
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("logfog"))
         .args(["mcp", log.to_str().unwrap()])
@@ -108,10 +283,10 @@ fn mcp_stdio_handshake_and_tools() {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}
         }),
     );
-    assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18", "{init}");
     assert!(init["result"]["capabilities"]["tools"].is_object());
     assert_eq!(init["result"]["serverInfo"]["name"], "logfog");
 
@@ -134,6 +309,7 @@ fn mcp_stdio_handshake_and_tools() {
         "logfog_query",
         "logfog_trace",
         "logfog_context",
+        "logfog_markdown",
     ] {
         let found = listed["result"]["tools"]
             .as_array()
@@ -142,6 +318,7 @@ fn mcp_stdio_handshake_and_tools() {
             .find(|t| t["name"] == tool)
             .unwrap_or_else(|| panic!("missing {tool}"));
         assert_eq!(found["inputSchema"]["type"], "object");
+        assert_eq!(found["annotations"]["readOnlyHint"], true);
     }
     let query = exchange(
         &mut stdin,
@@ -155,9 +332,10 @@ fn mcp_stdio_handshake_and_tools() {
     );
     let text = query["result"]["content"][0]["text"].as_str().unwrap();
     assert_eq!(query["result"]["content"][0]["type"], "text");
-    assert!(text.contains("file="), "{text}");
+    assert!(text.contains("id=") && text.contains("file="), "{text}");
     drop(stdin);
-    let _ = child.wait();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "mcp exited with {status}");
 }
 
 #[test]
@@ -178,12 +356,14 @@ fn mcp_without_paths_does_not_consume_stdin_as_logs() {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": {}
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}
         }),
     );
+    assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
     assert_eq!(init["result"]["serverInfo"]["name"], "logfog");
     drop(stdin);
-    let _ = child.wait();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "mcp exited with {status}");
 }
 
 #[test]

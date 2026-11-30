@@ -1,105 +1,143 @@
-//! JSON-RPC 2.0 MCP server over stdio (`logfog mcp`).
+//! Dual-era MCP server (`2026-07-28` + legacy `initialize`) over stdio (`logfog mcp`).
 //!
-//! Tools return counts, templates, and capped lines. `logfog_summary` stays
-//! under 500 tokens so an agent can orient itself before pulling raw lines.
+//! Built on the official `rmcp` SDK. Tools are read-only and return counts,
+//! templates, and token-budgeted lines. `logfog_summary` stays under 500 tokens
+//! so an agent can orient itself before pulling raw lines.
 
 use crate::engine::{render_summary, ContextView, Engine, EventPreview, PatternRow, Summary};
 use crate::types::estimate_tokens;
 use anyhow::{anyhow, Result};
+use rmcp::model::{
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+    DiscoverResult, Implementation, JsonObject, ListToolsResult, MetaObject,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+};
+use rmcp::service::{RequestContext, RoleServer, ServerInitializeError};
+use rmcp::{ErrorData as McpError, ServerHandler};
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
 use std::sync::{Arc, RwLock};
+use tokio::io::{AsyncRead, AsyncWrite};
 
-const PROTOCOL: &str = "2024-11-05";
+#[derive(Clone)]
+pub struct LogFogMcp {
+    engine: Arc<RwLock<Engine>>,
+}
 
-pub fn serve(engine: Arc<RwLock<Engine>>) -> Result<()> {
-    let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
-    let mut stdout = std::io::stdout().lock();
-    loop {
-        let Some(body) = read_message(&mut reader)? else {
-            break;
-        };
-        let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
-            let err = rpc_error(Value::Null, -32700, "parse error");
-            write_message(&mut stdout, &err)?;
-            continue;
-        };
-        let resp = {
+impl LogFogMcp {
+    pub fn new(engine: Arc<RwLock<Engine>>) -> Self {
+        Self { engine }
+    }
+}
+
+impl ServerHandler for LogFogMcp {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("logfog", env!("CARGO_PKG_VERSION")))
+            .with_instructions(
+                "Read-only structured log explorer. Start with logfog_summary, then logfog_patterns, then logfog_query or logfog_trace, and follow up with logfog_context or logfog_markdown using the event id.",
+            )
+    }
+
+    async fn discover(
+        &self,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, McpError> {
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            self.get_info(),
+        )
+        .with_ttl_ms(3_600_000)
+        .with_cache_scope(CacheScope::Public))
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        Ok(ListToolsResult::with_all_items(tool_defs())
+            .with_ttl_ms(3_600_000)
+            .with_cache_scope(CacheScope::Public))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let engine = self.engine.clone();
+        let name = request.name.into_owned();
+        let args = Value::Object(request.arguments.unwrap_or_default());
+        let outcome = tokio::task::spawn_blocking(move || {
             let guard = engine.read().unwrap_or_else(|err| err.into_inner());
-            handle_message(&guard, &msg)
-        };
-        if let Some(resp) = resp {
-            write_message(&mut stdout, &resp)?;
-        }
-    }
-    Ok(())
-}
+            call_tool_text(&guard, &name, &args)
+        })
+        .await
+        .map_err(|err| McpError::internal_error(format!("tool worker failed: {err}"), None))?;
 
-pub fn handle_message(engine: &Engine, msg: &Value) -> Option<Value> {
-    let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    let id = msg.get("id").cloned().unwrap_or(Value::Null);
-    // Notifications have no id.
-    let is_notification = msg.get("id").is_none() || method.starts_with("notifications/");
-    if method.starts_with("notifications/") {
-        return None;
-    }
-    let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": PROTOCOL,
-            "capabilities": { "tools": { "listChanged": false } },
-            "serverInfo": { "name": "logfog", "version": env!("CARGO_PKG_VERSION") }
-        })),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_defs() })),
-        "tools/call" => {
-            let params = msg.get("params").cloned().unwrap_or(json!({}));
-            call_tool(engine, &params)
-        }
-        _ => {
-            if is_notification {
-                return None;
+        let result = match outcome {
+            Ok(text) => {
+                let tokens = estimate_tokens(&text);
+                let mut meta = MetaObject::new();
+                meta.insert("estimated_tokens".into(), json!(tokens));
+                let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
+                res.meta = Some(meta);
+                res
             }
-            Err(anyhow!("method not found: {method}"))
-        }
-    };
-    Some(match result {
-        Ok(value) => json!({ "jsonrpc": "2.0", "id": id, "result": value }),
-        Err(err) => rpc_error(id, -32601, &err.to_string()),
-    })
+            Err(err) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
+        };
+        Ok(CallToolResponse::Complete(result))
+    }
 }
 
-fn call_tool(engine: &Engine, params: &Value) -> Result<Value> {
-    let name = params
-        .get("name")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("missing tool name"))?;
-    let args = params.get("arguments").cloned().unwrap_or(json!({}));
-    let text = match name {
+/// Serve MCP over stdio using a dedicated Tokio runtime.
+pub fn serve(engine: Arc<RwLock<Engine>>) -> Result<()> {
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(serve_async(engine))
+}
+
+/// Serve MCP over stdio inside an existing Tokio runtime.
+pub async fn serve_async(engine: Arc<RwLock<Engine>>) -> Result<()> {
+    serve_io(engine, rmcp::transport::stdio()).await
+}
+
+/// Serve MCP over any async reader/writer pair (used by stdio and tests).
+pub async fn serve_io<R, W>(engine: Arc<RwLock<Engine>>, transport: (R, W)) -> Result<()>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+{
+    let handler = LogFogMcp::new(engine);
+    match rmcp::serve_server(handler, transport).await {
+        Ok(running) => {
+            let _ = running.waiting().await;
+            Ok(())
+        }
+        Err(ServerInitializeError::ConnectionClosed(_)) => Ok(()),
+        Err(err) => Err(anyhow!("mcp server error: {err}")),
+    }
+}
+
+pub fn call_tool_text(engine: &Engine, name: &str, args: &Value) -> Result<String> {
+    match name {
         "logfog_summary" => {
             let q = args.get("q").and_then(|v| v.as_str()).unwrap_or("");
-            engine.summary_text(q, 500)?
+            engine.summary_text(q, 500)
         }
-        "logfog_patterns" => patterns_text(engine, &args)?,
-        "logfog_query" => query_text(engine, &args)?,
-        "logfog_trace" => trace_text(engine, &args)?,
-        "logfog_context" => context_text(engine, &args)?,
+        "logfog_patterns" => patterns_text(engine, args),
+        "logfog_query" => query_text(engine, args),
+        "logfog_trace" => trace_text(engine, args),
+        "logfog_context" => context_text(engine, args),
         "logfog_markdown" => {
             let id = args
                 .get("id")
                 .and_then(|v| v.as_u64())
                 .ok_or_else(|| anyhow!("logfog_markdown requires id"))? as u32;
             let n = args.get("lines").and_then(|v| v.as_u64()).unwrap_or(20) as u32;
-            crate::engine::to_markdown(engine, id, n)?
+            crate::engine::to_markdown(engine, id, n)
         }
-        other => return Err(anyhow!("unknown tool {other}")),
-    };
-    let tokens = estimate_tokens(&text);
-    Ok(json!({
-        "content": [{ "type": "text", "text": text }],
-        "isError": false,
-        "_meta": { "estimated_tokens": tokens }
-    }))
+        other => Err(anyhow!("unknown tool {other}")),
+    }
 }
 
 fn patterns_text(engine: &Engine, args: &Value) -> Result<String> {
@@ -209,8 +247,8 @@ fn format_event_line(ev: &EventPreview) -> String {
         ev.service.clone()
     };
     format!(
-        "file={} line={} offset={} {ts} {} {svc} {}",
-        ev.file_id, ev.line, ev.offset, ev.level, ev.message
+        "id={} file={} line={} offset={} {ts} {} {svc} {}",
+        ev.id, ev.file_id, ev.line, ev.offset, ev.level, ev.message
     )
 }
 
@@ -242,8 +280,8 @@ fn render_context(ctx: &ContextView) -> String {
     let ev = &ctx.event;
     let mut lines = vec![
         format!(
-            "file={} line={} offset={} level={} service={}",
-            ev.file_id, ev.line, ev.offset, ev.level, ev.service
+            "id={} file={} line={} offset={} level={} service={}",
+            ev.id, ev.file_id, ev.line, ev.offset, ev.level, ev.service
         ),
         format!("message {}", ev.message),
         "--- before".into(),
@@ -283,51 +321,67 @@ pub fn summary_token_guard(engine: &Engine) -> Result<(Summary, String)> {
     Ok((summary, text))
 }
 
-fn tool_defs() -> Value {
-    json!([
-        {
-            "name": "logfog_summary",
-            "description": "Totals, time span, severity breakdown, top 10 error templates, and anomaly windows. Under 500 tokens.",
-            "inputSchema": {
+fn readonly_annotations() -> ToolAnnotations {
+    ToolAnnotations::new().read_only(true).open_world(false)
+}
+
+fn schema_obj(value: Value) -> Arc<JsonObject> {
+    match value {
+        Value::Object(map) => Arc::new(map),
+        _ => Arc::new(JsonObject::new()),
+    }
+}
+
+pub fn tool_defs() -> Vec<Tool> {
+    let ann = readonly_annotations();
+    vec![
+        Tool::new(
+            "logfog_summary",
+            "Totals, time span, severity breakdown, top 10 error templates, and anomaly windows. Under 500 tokens.",
+            schema_obj(json!({
                 "type": "object",
                 "properties": {
                     "q": { "type": "string", "description": "Optional filter using LogFog query syntax" }
                 },
                 "additionalProperties": false
-            }
-        },
-        {
-            "name": "logfog_patterns",
-            "description": "Drain templates with counts, severity, and spike notes. Filter with level, service, or q.",
-            "inputSchema": {
+            })),
+        )
+        .with_annotations(ann.clone()),
+        Tool::new(
+            "logfog_patterns",
+            "Drain templates with counts, severity, and spike notes. Filter with level, service, or q.",
+            schema_obj(json!({
                 "type": "object",
                 "properties": {
                     "level": { "type": "string" },
                     "service": { "type": "string" },
                     "q": { "type": "string" },
-                    "sort": { "type": "string", "enum": ["count", "spike"] },
+                    "sort": { "type": "string", "enum": ["count", "spike", "rare"] },
                     "limit": { "type": "integer" }
                 },
                 "additionalProperties": false
-            }
-        },
-        {
-            "name": "logfog_query",
-            "description": "Facet, regex, and time query. Results are deduplicated and capped by line count and token budget.",
-            "inputSchema": {
+            })),
+        )
+        .with_annotations(ann.clone()),
+        Tool::new(
+            "logfog_query",
+            "Facet, regex, and time query. Results are deduplicated and capped by line count and token budget.",
+            schema_obj(json!({
                 "type": "object",
                 "properties": {
                     "q": { "type": "string" },
                     "limit": { "type": "integer" },
-                    "token_budget": { "type": "integer" }
+                    "token_budget": { "type": "integer" },
+                    "newest_first": { "type": "boolean" }
                 },
                 "additionalProperties": false
-            }
-        },
-        {
-            "name": "logfog_trace",
-            "description": "Chronological cross-service lifecycle for a trace_id, request_id, span_id, or correlation_id.",
-            "inputSchema": {
+            })),
+        )
+        .with_annotations(ann.clone()),
+        Tool::new(
+            "logfog_trace",
+            "Chronological cross-service lifecycle for a trace_id, request_id, span_id, or correlation_id.",
+            schema_obj(json!({
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
@@ -335,12 +389,13 @@ fn tool_defs() -> Value {
                 },
                 "required": ["id"],
                 "additionalProperties": false
-            }
-        },
-        {
-            "name": "logfog_context",
-            "description": "±N lines around an event plus the full folded stack. Address it by id, or by file_id plus line or offset.",
-            "inputSchema": {
+            })),
+        )
+        .with_annotations(ann.clone()),
+        Tool::new(
+            "logfog_context",
+            "±N lines around an event plus the full folded stack. Address it by id, or by file_id plus line or offset.",
+            schema_obj(json!({
                 "type": "object",
                 "properties": {
                     "id": { "type": "integer" },
@@ -351,12 +406,13 @@ fn tool_defs() -> Value {
                     "token_budget": { "type": "integer" }
                 },
                 "additionalProperties": false
-            }
-        },
-        {
-            "name": "logfog_markdown",
-            "description": "Markdown for one event: folded stack, ±N context lines, and correlated trace lines. Use the id from logfog_query.",
-            "inputSchema": {
+            })),
+        )
+        .with_annotations(ann.clone()),
+        Tool::new(
+            "logfog_markdown",
+            "Markdown for one event: folded stack, ±N context lines, and correlated trace lines. Use the id from logfog_query.",
+            schema_obj(json!({
                 "type": "object",
                 "properties": {
                     "id": { "type": "integer" },
@@ -364,43 +420,8 @@ fn tool_defs() -> Value {
                 },
                 "required": ["id"],
                 "additionalProperties": false
-            }
-        }
-    ])
-}
-
-fn rpc_error(id: Value, code: i32, message: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": { "code": code, "message": message }
-    })
-}
-
-/// Newline-delimited JSON-RPC, the MCP stdio transport.
-pub fn encode_message(value: &Value) -> Vec<u8> {
-    let mut out = serde_json::to_vec(value).unwrap_or_default();
-    out.push(b'\n');
-    out
-}
-
-pub fn read_message<R: BufRead>(reader: &mut R) -> Result<Option<Vec<u8>>> {
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(None);
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        return Ok(Some(trimmed.as_bytes().to_vec()));
-    }
-}
-
-fn write_message<W: Write>(out: &mut W, value: &Value) -> Result<()> {
-    out.write_all(&encode_message(value))?;
-    out.flush()?;
-    Ok(())
+            })),
+        )
+        .with_annotations(ann),
+    ]
 }
