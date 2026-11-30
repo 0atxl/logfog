@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+logfog.sqlite
+logfog.sqlite-*
+*.db
+.DS_Store
+
+# Local-only agent, research, and reference docs (only README.md is tracked)
+/docs/
+/*.md
+!/README.md

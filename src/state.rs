@@ -1,0 +1,69 @@
+//! On-disk state. Override with `LOGFOG_STATE_DIR`. Otherwise this is
+//! `$XDG_STATE_HOME/logfog` (or the platform state directory).
+
+use std::path::PathBuf;
+
+pub fn root() -> PathBuf {
+    if let Ok(dir) = std::env::var("LOGFOG_STATE_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    dirs::state_dir()
+        .or_else(dirs::data_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("logfog")
+}
+
+pub fn ensure_root() -> PathBuf {
+    let dir = root();
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn session_db() -> PathBuf {
+    ensure_root().join("session.sqlite")
+}
+
+pub fn retain_bytes() -> u64 {
+    let mb = std::env::var("LOGFOG_RETAIN_MB")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(512);
+    mb.saturating_mul(1024 * 1024)
+}
+
+pub fn session_dir(id: &str) -> PathBuf {
+    ensure_root().join("sessions").join(sanitize(id))
+}
+
+pub fn spool_path(id: &str) -> PathBuf {
+    session_dir(id).join("spool.log")
+}
+
+pub fn meta_path(id: &str) -> PathBuf {
+    session_dir(id).join("meta.json")
+}
+
+pub fn session_exists(id: &str) -> bool {
+    meta_path(id).is_file() || spool_path(id).is_file()
+}
+
+fn sanitize(id: &str) -> String {
+    let cleaned: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    if cleaned.is_empty() {
+        "session".into()
+    } else {
+        cleaned
+    }
+}
