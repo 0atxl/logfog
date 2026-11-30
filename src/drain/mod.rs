@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 
 const DEPTH_TOKENS: usize = 3;
 const SIM_THRESHOLD: f64 = 0.5;
+const MAX_FALLBACK_SCAN: usize = 64;
 const BUCKET_NS: i64 = 60_000_000_000;
 
 #[derive(Debug, Clone)]
@@ -39,6 +40,7 @@ struct Node {
 pub struct Miner {
     nodes: Vec<Node>,
     by_len: HashMap<usize, usize>,
+    by_len_clusters: HashMap<usize, Vec<u32>>,
     pub clusters: Vec<Cluster>,
 }
 
@@ -56,6 +58,7 @@ impl Miner {
                 clusters: Vec::new(),
             }],
             by_len: HashMap::new(),
+            by_len_clusters: HashMap::new(),
             clusters: Vec::new(),
         }
     }
@@ -81,6 +84,7 @@ impl Miner {
             buckets: Vec::new(),
         });
         self.insert_tree(len, &tokens, id);
+        self.by_len_clusters.entry(len).or_default().push(id);
         self.merge(id, &tokens, level, ts_ns);
         id
     }
@@ -102,7 +106,16 @@ impl Miner {
 
     fn find_match(&self, len: usize, tokens: &[String]) -> Option<u32> {
         let cands = self.candidates(len, tokens).unwrap_or_default();
-        best_of(self, cands, tokens, None)
+        if let Some((id, _)) =
+            best_of(self, cands, tokens, None).filter(|(_, score)| *score >= SIM_THRESHOLD)
+        {
+            return Some(id);
+        }
+        // Bounded same-length similarity fallback when an unmasked variable
+        // diverges inside the first `DEPTH_TOKENS` positions.
+        let same_len = self.by_len_clusters.get(&len)?;
+        let start = same_len.len().saturating_sub(MAX_FALLBACK_SCAN);
+        best_of(self, same_len[start..].iter().copied(), tokens, None)
             .filter(|(_, score)| *score >= SIM_THRESHOLD)
             .map(|(id, _)| id)
     }
@@ -151,40 +164,89 @@ impl Miner {
     }
 
     fn merge(&mut self, id: u32, tokens: &[String], level: Level, ts_ns: i64) {
-        let c = &mut self.clusters[id as usize];
-        if c.tokens.len() == tokens.len() {
-            let mut changed = false;
-            for (slot, incoming) in c.tokens.iter_mut().zip(tokens) {
-                if slot != incoming {
-                    *slot = "<*>".to_string();
-                    changed = true;
+        let mut prefix_wild_changed = false;
+        let updated_tokens = {
+            let c = &mut self.clusters[id as usize];
+            if c.tokens.len() == tokens.len() {
+                let mut changed = false;
+                for (pos, (slot, incoming)) in c.tokens.iter_mut().zip(tokens).enumerate() {
+                    if slot != incoming {
+                        *slot = "<*>".to_string();
+                        changed = true;
+                        if pos < DEPTH_TOKENS {
+                            prefix_wild_changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    c.template = c.tokens.join(" ");
                 }
             }
-            if changed {
-                c.template = c.tokens.join(" ");
+            c.count += 1;
+            c.levels[level as usize] += 1;
+            if ts_ns > 0 {
+                if c.first_ns == 0 || ts_ns < c.first_ns {
+                    c.first_ns = ts_ns;
+                }
+                if ts_ns > c.last_ns {
+                    c.last_ns = ts_ns;
+                }
+                let bucket = ts_ns - ts_ns.rem_euclid(BUCKET_NS);
+                let err = u32::from(level.is_error());
+                insert_bucket(&mut c.buckets, bucket, err);
+            }
+            if prefix_wild_changed {
+                Some(c.tokens.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(new_tokens) = updated_tokens {
+            self.insert_tree_dedup(new_tokens.len(), &new_tokens, id);
+        }
+    }
+
+    fn insert_tree_dedup(&mut self, len: usize, tokens: &[String], id: u32) {
+        if !self.by_len.contains_key(&len) {
+            let idx = self.alloc_node();
+            self.by_len.insert(len, idx);
+        }
+        let mut node = self.by_len[&len];
+        let limit = DEPTH_TOKENS.min(tokens.len());
+        for token in tokens.iter().take(limit) {
+            if let Some(next) = self.nodes[node].children.get(token).copied() {
+                node = next;
+            } else {
+                let next = self.alloc_node();
+                self.nodes[node].children.insert(token.clone(), next);
+                node = next;
             }
         }
-        c.count += 1;
-        c.levels[level as usize] += 1;
-        if ts_ns > 0 {
-            if c.first_ns == 0 || ts_ns < c.first_ns {
-                c.first_ns = ts_ns;
-            }
-            if ts_ns > c.last_ns {
-                c.last_ns = ts_ns;
-            }
-            let bucket = ts_ns - ts_ns.rem_euclid(BUCKET_NS);
-            let err = u32::from(level.is_error());
-            if let Some(last) = c.buckets.last_mut() {
-                if last.0 == bucket {
-                    last.1 = last.1.saturating_add(1);
-                    last.2 = last.2.saturating_add(err);
-                } else {
-                    c.buckets.push((bucket, 1, err));
-                }
-            } else {
-                c.buckets.push((bucket, 1, err));
-            }
+        if !self.nodes[node].clusters.contains(&id) {
+            self.nodes[node].clusters.push(id);
+        }
+    }
+}
+
+fn insert_bucket(buckets: &mut Vec<(i64, u32, u32)>, bucket: i64, err: u32) {
+    if let Some(last) = buckets.last_mut() {
+        if last.0 == bucket {
+            last.1 = last.1.saturating_add(1);
+            last.2 = last.2.saturating_add(err);
+            return;
+        }
+        if bucket > last.0 {
+            buckets.push((bucket, 1, err));
+            return;
+        }
+    }
+    match buckets.binary_search_by_key(&bucket, |b| b.0) {
+        Ok(idx) => {
+            buckets[idx].1 = buckets[idx].1.saturating_add(1);
+            buckets[idx].2 = buckets[idx].2.saturating_add(err);
+        }
+        Err(idx) => {
+            buckets.insert(idx, (bucket, 1, err));
         }
     }
 }
@@ -212,10 +274,20 @@ fn similarity(a: &[String], b: &[String]) -> f64 {
         return 0.0;
     }
     let mut matches = 0usize;
+    let mut literal_matches = 0usize;
     for (x, y) in a.iter().zip(b) {
-        if x == y || x == "<*>" || y == "<*>" {
+        if x == y {
             matches += 1;
+            if x != "<*>" {
+                literal_matches += 1;
+            }
+        } else if x.starts_with('/') && y.starts_with('/') {
+            // Keep distinct literal route/path endpoints as separate templates.
+            return 0.0;
         }
+    }
+    if literal_matches == 0 {
+        return 0.0;
     }
     matches as f64 / a.len() as f64
 }
@@ -355,5 +427,46 @@ mod tests {
             .find(|c| c.template == "User <*> logged in from <*>")
             .unwrap();
         assert_eq!(user.count, 3);
+    }
+
+    #[test]
+    fn clusters_early_position_variables() {
+        let mut miner = Miner::new();
+        let a = miner.observe(
+            "User alice logged in from 10.0.0.1",
+            Level::Info,
+            1_700_000_000_000_000_000,
+        );
+        let b = miner.observe(
+            "User bob logged in from 10.0.0.2",
+            Level::Info,
+            1_700_000_060_000_000_000,
+        );
+        let c = miner.observe(
+            "User charlie logged in from 10.0.0.3",
+            Level::Info,
+            1_700_000_000_000_000_000,
+        );
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+        assert_eq!(miner.clusters.len(), 1);
+        assert_eq!(miner.clusters[0].template, "User <*> logged in from <*>");
+        assert_eq!(miner.clusters[0].count, 3);
+        // Out-of-order timestamps still keep buckets sorted and merged.
+        assert_eq!(miner.clusters[0].buckets.len(), 2);
+        assert!(miner.clusters[0].buckets[0].0 < miner.clusters[0].buckets[1].0);
+        assert_eq!(miner.clusters[0].buckets[0].1, 2);
+        assert_eq!(miner.clusters[0].buckets[1].1, 1);
+    }
+
+    #[test]
+    fn distinct_word_paths_stay_separate_clusters() {
+        let mut miner = Miner::new();
+        let a = miner.observe("GET /api/v1/checkout 200", Level::Info, 1);
+        let b = miner.observe("GET /api/v1/users 200", Level::Info, 2);
+        let c = miner.observe("GET /api/v1/users 500", Level::Error, 3);
+        assert_ne!(a, b);
+        assert_eq!(b, c);
+        assert_eq!(miner.clusters.len(), 2);
     }
 }

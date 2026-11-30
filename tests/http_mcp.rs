@@ -18,16 +18,12 @@ fn fixture(name: &str) -> std::path::PathBuf {
         .join(name)
 }
 
-fn app() -> axum::Router {
+fn app() -> (tempfile::TempDir, axum::Router) {
     let mut engine = Engine::new();
     engine.ingest_path(&fixture("query.log"), false).unwrap();
     let dir = tempdir().unwrap();
     let session = SessionStore::open(&dir.path().join("session.sqlite")).unwrap();
-    // Leak the tempdir for the process lifetime of the test router. The
-    // connection keeps the file open; dropping the dir would delete it on
-    // some platforms while the handle is live. Keep the path alive via meta.
     session.set_meta("fixture", "query.log").unwrap();
-    std::mem::forget(dir);
     let (tx, _rx) = broadcast::channel(16);
     let state = AppState {
         engine: Arc::new(RwLock::new(engine)),
@@ -36,7 +32,7 @@ fn app() -> axum::Router {
         token: "test-token".into(),
         port: 7474,
     };
-    router(state)
+    (dir, router(state))
 }
 
 fn authed(uri: &str) -> Request<Body> {
@@ -57,7 +53,7 @@ async fn get_json(app: &axum::Router, uri: &str) -> Value {
 
 #[tokio::test]
 async fn http_endpoints() {
-    let app = app();
+    let (_dir, app) = app();
     let summary = get_json(&app, "/api/summary").await;
     assert!(summary["total"].as_u64().unwrap() >= 5);
     assert!(summary["levels"]["error"].as_u64().unwrap() >= 1);

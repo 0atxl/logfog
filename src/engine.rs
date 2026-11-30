@@ -42,6 +42,14 @@ impl Engine {
     }
 
     pub fn ingest_bytes(&mut self, origin: Origin, data: Vec<u8>) -> Result<u32> {
+        self.ingest_bytes_with_mode(origin, data, false)
+    }
+
+    pub fn ingest_live_bytes(&mut self, origin: Origin, data: Vec<u8>) -> Result<u32> {
+        self.ingest_bytes_with_mode(origin, data, true)
+    }
+
+    fn ingest_bytes_with_mode(&mut self, origin: Origin, data: Vec<u8>, live: bool) -> Result<u32> {
         let has_ansi = data.contains(&0x1b);
         let id = self.index.add_file(IndexedFile {
             origin,
@@ -50,10 +58,24 @@ impl Engine {
             inode: None,
             indexed_upto: 0,
             next_line: 1,
+            last_ts_ns: 0,
+            live,
             has_ansi,
             events: Vec::new(),
         });
         self.consume(id, false);
+        Ok(id)
+    }
+
+    pub fn ingest_session(&mut self, session_id: &str, followable: bool) -> Result<u32> {
+        let path = crate::state::spool_path(session_id);
+        if !path.is_file() {
+            anyhow::bail!("no session {session_id}");
+        }
+        let id = self.ingest_path(&path, followable)?;
+        let file = self.index.file_mut(id);
+        file.origin.name = format!("session:{session_id}");
+        file.live = true;
         Ok(id)
     }
 
@@ -85,6 +107,8 @@ impl Engine {
             inode,
             indexed_upto: 0,
             next_line: 1,
+            last_ts_ns: 0,
+            live: false,
             has_ansi,
             events: Vec::new(),
         });
@@ -133,6 +157,8 @@ impl Engine {
             inode: None,
             indexed_upto: 0,
             next_line: 1,
+            last_ts_ns: 0,
+            live: true,
             has_ansi: false,
             events: Vec::new(),
         });
@@ -187,7 +213,7 @@ impl Engine {
             let data = std::fs::read(path).unwrap_or_default();
             let mut origin = origin;
             origin.name = format!("{}#rotated", origin.name.trim_end_matches("#rotated"));
-            let id = self.ingest_bytes(origin, data)?;
+            let id = self.ingest_live_bytes(origin, data)?;
             let f = self.index.file_mut(id);
             f.path = Some(path.to_path_buf());
             f.inode = inode;
@@ -237,6 +263,8 @@ impl Engine {
             return Vec::new();
         }
         let origin = self.index.file(file_id).origin.clone();
+        let live_arrival = streaming || self.index.file(file_id).live;
+        let mut last_ts = self.index.file(file_id).last_ts_ns;
         let mut pos = start;
         let mut stream_now: Option<String> = None;
         let mut next_line = self.index.file(file_id).next_line.max(1);
@@ -261,17 +289,28 @@ impl Engine {
                             .push(("stream".into(), crate::types::FacetValue::Str(stream)));
                     }
                 }
-                let arrived = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as i64)
-                    .unwrap_or(0);
+                let fallback_ts = if parsed.ts_ns > 0 {
+                    0
+                } else if live_arrival {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as i64)
+                        .unwrap_or(0)
+                } else {
+                    last_ts
+                };
                 let event_ts = if parsed.ts_ns > 0 {
                     parsed.ts_ns
                 } else {
-                    arrived
+                    fallback_ts
                 };
+                if event_ts > 0 {
+                    last_ts = event_ts;
+                }
                 let tid = self.drain.observe(&parsed.message, parsed.level, event_ts);
-                let eid = self.index.append(file_id, &group, &parsed, tid, arrived);
+                let eid = self
+                    .index
+                    .append(file_id, &group, &parsed, tid, fallback_ts);
                 self.drain.note_event(tid, eid);
             }
             if new_upto <= pos {
@@ -655,18 +694,7 @@ impl Engine {
                     row.last_ns = rec.ts_ns;
                 }
                 let bucket = rec.ts_ns - rec.ts_ns.rem_euclid(60_000_000_000);
-                if let Some(last) = row.buckets.last_mut() {
-                    if *last == bucket {
-                        // counted below
-                    }
-                }
-                if row.buckets.last().copied() != Some(bucket) {
-                    row.buckets.push(bucket);
-                    row.bucket_n.push(0);
-                }
-                if let Some(n) = row.bucket_n.last_mut() {
-                    *n += 1;
-                }
+                insert_pat_bucket(&mut row.buckets, &mut row.bucket_n, bucket);
             }
         }
         let mut rows = Vec::new();
@@ -742,21 +770,12 @@ impl Engine {
             .record(id)
             .ok_or_else(|| anyhow!("unknown event {id}"))?;
         let file = self.index.file(rec.file_id);
-        let bytes = file.bytes.read_range(0, file.bytes.byte_len());
-        let lines = physical_lines(&bytes);
-        let start = rec.line.saturating_sub(1) as usize;
-        let span = rec.span_lines.max(1) as usize;
-        let end = (start + span).min(lines.len());
-        let n = n as usize;
-        let before_from = start.saturating_sub(n);
-        let after_to = (end + n).min(lines.len());
-        let before = lines[before_from..start].to_vec();
-        let after = lines[end..after_to].to_vec();
-        let event_lines = if start < lines.len() {
-            lines[start..end.min(lines.len())].join("\n")
-        } else {
-            String::new()
-        };
+        let total = file.bytes.byte_len();
+        let ev_end = rec.offset.saturating_add(u64::from(rec.len)).min(total);
+        let ev_raw = file.bytes.read_range(rec.offset, ev_end);
+        let event_lines = trim_event_lines(&ev_raw);
+        let before = read_lines_before(&file.bytes, rec.offset, n as usize);
+        let after = read_lines_after(&file.bytes, ev_end, n as usize);
         let stack = if event_lines.contains('\n') {
             event_lines
                 .split_once('\n')
@@ -908,7 +927,9 @@ impl Engine {
         let mut tokens = 0usize;
         let mut skipped = 0usize;
         let mut truncated = false;
+        let mut visited = 0usize;
         for id in ids {
+            visited += 1;
             let Some(preview) = self.preview(id) else {
                 continue;
             };
@@ -925,19 +946,29 @@ impl Engine {
             }
             if events.len() >= req.limit {
                 truncated = true;
+                visited -= 1;
                 break;
             }
             if let Some(budget) = req.token_budget {
                 if !events.is_empty() && tokens + cost > budget {
                     truncated = true;
+                    visited -= 1;
                     break;
                 }
             }
             tokens += cost;
             events.push(preview);
         }
-        let remaining = total.saturating_sub(req.offset.saturating_add(events.len()));
-        if remaining > 0 && events.len() >= req.limit {
+        let remaining = if req.dedup {
+            if truncated {
+                total.saturating_sub(visited)
+            } else {
+                0
+            }
+        } else {
+            total.saturating_sub(req.offset.saturating_add(events.len()))
+        };
+        if !req.dedup && remaining > 0 && events.len() >= req.limit {
             truncated = true;
         }
         Ok(QueryPage {
@@ -1065,6 +1096,102 @@ fn contains_ignore_ascii(hay: &str, needle: &str) -> bool {
         }
     }
     false
+}
+
+fn insert_pat_bucket(buckets: &mut Vec<i64>, counts: &mut Vec<u32>, bucket: i64) {
+    if let Some(&last) = buckets.last() {
+        if last == bucket {
+            if let Some(n) = counts.last_mut() {
+                *n = n.saturating_add(1);
+            }
+            return;
+        }
+        if bucket > last {
+            buckets.push(bucket);
+            counts.push(1);
+            return;
+        }
+    }
+    match buckets.binary_search(&bucket) {
+        Ok(idx) => counts[idx] = counts[idx].saturating_add(1),
+        Err(idx) => {
+            buckets.insert(idx, bucket);
+            counts.insert(idx, 1);
+        }
+    }
+}
+
+fn trim_event_lines(raw: &[u8]) -> String {
+    let mut slice = raw;
+    if slice.ends_with(b"\n") {
+        slice = &slice[..slice.len() - 1];
+    }
+    if slice.ends_with(b"\r") {
+        slice = &slice[..slice.len() - 1];
+    }
+    let text = String::from_utf8_lossy(slice);
+    let stripped = if slice.contains(&0x1b) {
+        parser::strip_ansi(&text)
+    } else {
+        text.into_owned()
+    };
+    stripped
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn read_lines_before(bytes: &FileBytes, offset: u64, n: usize) -> Vec<String> {
+    const MAX_WINDOW: u64 = 4 * 1024 * 1024;
+    if n == 0 || offset == 0 {
+        return Vec::new();
+    }
+    let mut window = 8 * 1024u64;
+    let slice = loop {
+        let start = offset.saturating_sub(window);
+        let raw = bytes.read_range(start, offset);
+        let trimmed = raw.strip_suffix(b"\n").unwrap_or(&raw);
+        let newlines = trimmed.iter().filter(|&&b| b == b'\n').count();
+        if newlines >= n || start == 0 || window >= MAX_WINDOW {
+            break trimmed.to_vec();
+        }
+        window = window.saturating_mul(2).min(MAX_WINDOW);
+    };
+    if slice.is_empty() && offset <= 1 {
+        return Vec::new();
+    }
+    let mut lines = physical_lines(&slice);
+    if lines.len() > n {
+        let drain = lines.len() - n;
+        lines.drain(..drain);
+    }
+    lines
+}
+
+fn read_lines_after(bytes: &FileBytes, end: u64, n: usize) -> Vec<String> {
+    const MAX_WINDOW: u64 = 4 * 1024 * 1024;
+    let total = bytes.byte_len();
+    if n == 0 || end >= total {
+        return Vec::new();
+    }
+    let mut window = 8 * 1024u64;
+    let slice = loop {
+        let stop = end.saturating_add(window).min(total);
+        let raw = bytes.read_range(end, stop);
+        let newlines = raw.iter().filter(|&&b| b == b'\n').count();
+        if newlines >= n || stop >= total || window >= MAX_WINDOW {
+            break raw;
+        }
+        window = window.saturating_mul(2).min(MAX_WINDOW);
+    };
+    let trimmed = slice.strip_suffix(b"\n").unwrap_or(&slice);
+    if trimmed.is_empty() && slice.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = physical_lines(trimmed);
+    lines.truncate(n);
+    lines
 }
 
 fn physical_lines(data: &[u8]) -> Vec<String> {
@@ -1259,14 +1386,24 @@ pub fn to_markdown(engine: &Engine, id: u32, lines: u32) -> Result<String> {
     out.push_str("```\n");
     if let Some(cid) = [
         "trace_id",
+        "traceId",
         "request_id",
+        "requestId",
         "req_id",
+        "reqId",
         "correlation_id",
+        "correlationId",
         "span_id",
+        "spanId",
     ]
     .iter()
     .find_map(|key| ev.facets.get(*key))
-    {
+    .or_else(|| {
+        ev.facets
+            .iter()
+            .find(|(k, _)| crate::types::is_correlation_key(k))
+            .map(|(_, v)| v)
+    }) {
         out.push_str(&format!("\n### trace {cid}\n\n"));
         for event in engine.trace(cid) {
             out.push_str(&format!(
@@ -1465,7 +1602,7 @@ pub fn load_batch(opts: &LoadRequest) -> Result<Engine> {
     if opts.read_stdin {
         engine.ingest_stdin()?;
     }
-    engine.ingest_paths(&opts.paths, false)?;
+    engine.ingest_paths(&opts.paths, opts.follow)?;
     for spec in &opts.ssh {
         let host = crate::sources::ssh_host(spec)?;
         for (name, bytes) in crate::sources::read_ssh(spec)? {
@@ -1498,6 +1635,7 @@ pub struct LoadRequest {
     pub docker: Vec<String>,
     pub journald: Vec<String>,
     pub read_stdin: bool,
+    pub follow: bool,
     pub remote_lines: usize,
 }
 
@@ -1509,6 +1647,7 @@ impl LoadRequest {
             docker: Vec::new(),
             journald: Vec::new(),
             read_stdin: false,
+            follow: false,
             remote_lines: 5_000,
         }
     }

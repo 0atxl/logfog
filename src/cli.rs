@@ -83,7 +83,7 @@ struct Common {
 struct PatternArgs {
     #[command(flatten)]
     common: Common,
-    /// `count` or `spike`.
+    /// `count`, `spike`, or `rare`.
     #[arg(long, default_value = "count")]
     sort: String,
     #[arg(long)]
@@ -162,16 +162,7 @@ pub fn run() -> Result<()> {
 }
 
 fn cmd_mcp(common: Common) -> Result<()> {
-    let mut engine = load_common(&common, false)?;
-    let attached = if let Some(id) = &common.attach {
-        let path = crate::state::spool_path(id);
-        if !path.is_file() {
-            anyhow::bail!("no session {id}");
-        }
-        Some(engine.ingest_path(&path, true)?)
-    } else {
-        None
-    };
+    let (engine, attached) = load_common_with_attach(&common, false, true)?;
     let engine = std::sync::Arc::new(std::sync::RwLock::new(engine));
     if let Some(file_id) = attached {
         let shared = engine.clone();
@@ -325,7 +316,7 @@ fn cmd_trace(args: TraceArgs) -> Result<()> {
 
 fn cmd_ui(common: Common) -> Result<()> {
     let follow_stdin = stdin_wanted(&common) && !std::io::stdin().is_terminal();
-    let follow_files = if common.follow {
+    let mut follow_files = if common.follow {
         engine::followed_paths(&common.paths)?
     } else {
         Vec::new()
@@ -335,24 +326,30 @@ fn cmd_ui(common: Common) -> Result<()> {
     // the tailer (`tail -F` / `docker logs -f`), not twice.
     let mut req = request_from(&common);
     req.read_stdin = false;
+    req.follow = common.follow;
     if common.follow {
         req.ssh.clear();
         req.docker.clear();
         req.journald.clear();
     }
-    let engine = if common.paths.is_empty()
+    let mut engine = if common.paths.is_empty()
         && common.ssh.is_empty()
         && common.docker.is_empty()
         && common.journald.is_empty()
+        && common.attach.is_none()
         && !follow_stdin
         && std::io::stdin().is_terminal()
     {
         return Err(anyhow!(
-            "pass log files, a glob, --ssh, --docker, --journald, or pipe stdin. Try `logfog --help`."
+            "pass log files, a glob, --attach, --ssh, --docker, --journald, or pipe stdin. Try `logfog --help`."
         ));
     } else {
         engine::load_batch(&req)?
     };
+    if let Some(id) = &common.attach {
+        engine.ingest_session(id, true)?;
+        follow_files.push(crate::state::spool_path(id));
+    }
     let opts = ServeOpts {
         port: common.port,
         db_path: common.db.clone().unwrap_or_else(crate::state::session_db),
@@ -388,10 +385,25 @@ fn cmd_tui(common: Common) -> Result<()> {
 }
 
 fn load_common(common: &Common, allow_stdin: bool) -> Result<Engine> {
+    let (engine, _) = load_common_with_attach(common, allow_stdin, false)?;
+    Ok(engine)
+}
+
+fn load_common_with_attach(
+    common: &Common,
+    allow_stdin: bool,
+    follow_attached: bool,
+) -> Result<(Engine, Option<u32>)> {
     let mut req = request_from(common);
     // `mcp` owns stdin for JSON-RPC and must never ingest it as logs.
     req.read_stdin = allow_stdin && stdin_wanted(common) && !std::io::stdin().is_terminal();
-    engine::load_batch(&req)
+    let mut engine = engine::load_batch(&req)?;
+    let attached = if let Some(id) = &common.attach {
+        Some(engine.ingest_session(id, follow_attached)?)
+    } else {
+        None
+    };
+    Ok((engine, attached))
 }
 
 fn request_from(common: &Common) -> LoadRequest {
@@ -406,6 +418,7 @@ fn request_from(common: &Common) -> LoadRequest {
         docker: common.docker.clone(),
         journald: common.journald.clone(),
         read_stdin: false,
+        follow: false,
         remote_lines: common.remote_lines,
     }
 }
@@ -415,7 +428,8 @@ fn stdin_wanted(common: &Common) -> bool {
         || (common.paths.is_empty()
             && common.ssh.is_empty()
             && common.docker.is_empty()
-            && common.journald.is_empty())
+            && common.journald.is_empty()
+            && common.attach.is_none())
 }
 
 fn normalize_args<I>(args: I) -> Vec<String>
@@ -474,10 +488,17 @@ fn is_flag_value(args: &[String], arg: &str) -> bool {
         "--query",
         "-q",
         "--db",
+        "--attach",
         "--sort",
         "--level",
         "--service",
         "--remote-lines",
+        "--name",
+        "--id",
+        "--file",
+        "--line",
+        "--offset",
+        "--lines",
     ];
     args.windows(2)
         .any(|w| values.contains(&w[0].as_str()) && w[1] == arg)

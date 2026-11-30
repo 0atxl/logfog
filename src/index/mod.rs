@@ -241,6 +241,10 @@ pub struct IndexedFile {
     pub indexed_upto: u64,
     /// Next 1-based line number, counting every physical line already consumed.
     pub next_line: u32,
+    /// Most recent timestamp observed in this file (for static-file timeless fallback).
+    pub last_ts_ns: i64,
+    /// Whether timeless lines from this source should be stamped with arrival time.
+    pub live: bool,
     pub has_ansi: bool,
     pub events: Vec<u32>,
 }
@@ -320,17 +324,25 @@ impl LogIndex {
         group: &RawGroup,
         parsed: &ParsedEvent,
         template_id: u32,
-        arrived_ns: i64,
+        fallback_ts_ns: i64,
     ) -> u32 {
         let parsed_ts = parsed.ts_ns;
-        let ts = if parsed_ts > 0 { parsed_ts } else { arrived_ns };
+        let ts = if parsed_ts > 0 {
+            parsed_ts
+        } else {
+            fallback_ts_ns
+        };
         let level = parsed.level;
         let id = self.event_count();
         self.push_packed(file_id, group, ts, level, template_id, parsed_ts > 0);
         let pairs = self.pack_facets(&parsed.facets);
         self.observe_facets(id, &parsed.facets);
         self.facets.push(&pairs);
-        self.files[file_id as usize].events.push(id);
+        let file = &mut self.files[file_id as usize];
+        file.events.push(id);
+        if ts > 0 {
+            file.last_ts_ns = ts;
+        }
         self.count = self.count.saturating_add(1);
         self.level_counts[level as usize] += 1;
         if ts > 0 {

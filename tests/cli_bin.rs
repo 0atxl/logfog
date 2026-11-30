@@ -219,3 +219,50 @@ fn rejects_leading_dash_docker_and_journald() {
     let stderr = String::from_utf8_lossy(&journal.get_output().stderr);
     assert!(stderr.contains("unsupported journald unit"), "{stderr}");
 }
+
+#[test]
+fn attach_works_across_cli_and_rejects_missing_session() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let missing = bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args(["summary", "--attach", "does-not-exist"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&missing.get_output().stderr);
+    assert!(stderr.contains("no session"), "{stderr}");
+
+    bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args([
+            "run",
+            "--name",
+            "dev",
+            "--",
+            "sh",
+            "-c",
+            "echo 'INFO server up'; echo 'ERROR db timeout' >&2",
+        ])
+        .assert()
+        .success();
+
+    let summary = bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args(["summary", "--attach", "dev", "--json"])
+        .assert()
+        .success();
+    let parsed: serde_json::Value = serde_json::from_slice(&summary.get_output().stdout).unwrap();
+    assert_eq!(parsed["total"], 2);
+    assert_eq!(parsed["levels"]["error"], 1);
+
+    let query = bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args(["query", "--attach", "dev", "--json", "stream:stderr"])
+        .assert()
+        .success();
+    let qjson: serde_json::Value = serde_json::from_slice(&query.get_output().stdout).unwrap();
+    assert_eq!(qjson["total"], 1);
+    assert!(qjson["events"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("db timeout"));
+}

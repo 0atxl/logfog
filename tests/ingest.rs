@@ -210,3 +210,80 @@ fn chunked_ingest_keeps_a_trailing_stack() {
         last.span_lines
     );
 }
+
+#[test]
+fn load_batch_with_follow_ingests_appended_lines() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live.log");
+    std::fs::write(&path, "2026-11-15T12:00:00Z INFO started\n").unwrap();
+
+    let mut req = logfog::engine::LoadRequest::paths_only(vec![path.display().to_string()]);
+    req.follow = true;
+    let mut engine = logfog::engine::load_batch(&req).unwrap();
+    assert_eq!(engine.len(), 1);
+
+    let mut fh = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(fh, "2026-11-15T12:00:05Z ERROR appended failure").unwrap();
+    fh.flush().unwrap();
+
+    let new_ids = engine.poll_path(&path).unwrap();
+    assert!(!new_ids.is_empty(), "followable file must ingest appends");
+    assert_eq!(engine.len(), 2);
+    let last = engine.preview(1).unwrap();
+    assert_eq!(last.level, "error");
+    assert!(last.message.contains("appended failure"));
+}
+
+#[test]
+fn static_file_timeless_lines_inherit_previous_timestamp() {
+    let mut engine = Engine::new();
+    engine.ingest_path(&fixture("demo.log"), false).unwrap();
+    let summary = engine.summary("").unwrap();
+    let tmin = summary.tmin_ns.unwrap();
+    let tmax = summary.tmax_ns.unwrap();
+    // All events in demo.log belong to a ~3h window on 2026-11-15, never jumping to wall clock.
+    let span_hours = (tmax - tmin) / 3_600_000_000_000;
+    assert!(
+        span_hours <= 4,
+        "expected ~3h span on demo.log, got {span_hours}h ({tmin}..{tmax})"
+    );
+    let last_hour = engine.query("since:1h").unwrap();
+    assert!(
+        last_hour.len() > 60,
+        "since:1h on demo.log should include timestamped Nov 15 events, got {}",
+        last_hour.len()
+    );
+}
+
+#[test]
+fn bounded_context_reads_exact_neighbors_at_start_middle_end() {
+    let mut engine = Engine::new();
+    let raw = "INFO line1\nINFO line2\n\nERROR boom\nTraceback (most recent call last):\n  File \"a.py\", line 1\nRuntimeError: bad\nINFO line8\nINFO line9\n";
+    engine
+        .ingest_bytes(Origin::file("ctx.log"), raw.as_bytes().to_vec())
+        .unwrap();
+
+    // First event: no before lines, has after lines.
+    let c0 = engine.context(Some(0), None, None, None, 2).unwrap();
+    assert!(c0.before.is_empty(), "{:?}", c0.before);
+    assert_eq!(c0.event_text, "INFO line1");
+    assert_eq!(c0.after, vec!["INFO line2", ""]);
+
+    // Folded traceback in the middle: preserves preceding blank line and trailing lines.
+    let c2 = engine.context(Some(2), None, None, None, 2).unwrap();
+    assert_eq!(c2.before, vec!["INFO line2", ""]);
+    assert!(c2.event_text.starts_with("ERROR boom\nTraceback"));
+    assert!(c2.stack.contains("RuntimeError: bad"));
+    assert_eq!(c2.after, vec!["INFO line8", "INFO line9"]);
+
+    // Last event: no after lines.
+    let last_id = engine.len() - 1;
+    let cl = engine.context(Some(last_id), None, None, None, 2).unwrap();
+    assert_eq!(cl.event_text, "INFO line9");
+    assert!(cl.after.is_empty(), "{:?}", cl.after);
+    assert_eq!(cl.before, vec!["RuntimeError: bad", "INFO line8"]);
+}

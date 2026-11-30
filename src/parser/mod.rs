@@ -195,20 +195,33 @@ struct StackFold {
     /// Python tracebacks end at `RuntimeError: ...`. Other stacks must not
     /// swallow a following `Error: ...` line from Node.
     python: bool,
+    /// Docker Compose service prefix if the opening line carried one.
+    compose_svc: Option<String>,
 }
 
 impl StackFold {
-    fn from_line(line: &str) -> Self {
+    fn from_line(raw_line: &str) -> Self {
+        let (compose_svc, line) = match split_compose_preserve_indent(raw_line) {
+            Some((svc, body)) => (Some(svc.to_string()), body),
+            None => (None, raw_line),
+        };
         Self {
             active: is_stack_header(line),
             saw_frame: false,
             soft_left: 4,
             finished: false,
             python: line.contains("Traceback"),
+            compose_svc,
         }
     }
 
-    fn absorb(&mut self, line: &str) -> bool {
+    fn absorb(&mut self, raw_line: &str) -> bool {
+        let line = match (&self.compose_svc, split_compose_preserve_indent(raw_line)) {
+            (Some(expected), Some((svc, body))) if svc == expected => body,
+            (Some(_), _) => return false,
+            (None, Some(_)) => return false,
+            (None, None) => raw_line,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return self.active;
@@ -252,15 +265,22 @@ impl StackFold {
     }
 }
 
+fn unwrap_compose_body(line: &str) -> &str {
+    split_compose_preserve_indent(line)
+        .map(|(_, body)| body)
+        .unwrap_or(line)
+}
+
 fn group_is_open(lines: &[LineRef]) -> bool {
     let Some(last) = lines.last() else {
         return false;
     };
-    let text = last.stripped.trim();
+    let last_body = unwrap_compose_body(&last.stripped);
+    let text = last_body.trim();
     if text.is_empty() {
         return false;
     }
-    if is_stack_header(text) || is_hard_continuation(&last.stripped) {
+    if is_stack_header(text) || is_hard_continuation(last_body) {
         return true;
     }
     // `Error: ...` / `RuntimeError: ...` often gains frames on the next line.
@@ -268,11 +288,15 @@ fn group_is_open(lines: &[LineRef]) -> bool {
     if is_python_exception_line(text) {
         return true;
     }
-    if last.stripped.starts_with(' ') || last.stripped.starts_with('\t') {
+    if last_body.starts_with(' ') || last_body.starts_with('\t') {
         return true;
     }
-    let saw_header = lines.iter().any(|l| is_stack_header(&l.stripped));
-    let saw_end = lines.iter().any(|l| is_python_exception_line(&l.stripped));
+    let saw_header = lines
+        .iter()
+        .any(|l| is_stack_header(unwrap_compose_body(&l.stripped)));
+    let saw_end = lines
+        .iter()
+        .any(|l| is_python_exception_line(unwrap_compose_body(&l.stripped)));
     saw_header && !saw_end
 }
 
@@ -325,6 +349,17 @@ pub fn interpret(first: &str, rest: &str, origin: &Origin) -> ParsedEvent {
             parsed.ts_ns = ts;
         }
     }
+    let rest_clean = if let Some(ref svc) = compose {
+        rest.lines()
+            .map(|l| match split_compose_preserve_indent(l) {
+                Some((s, body)) if s == svc => body,
+                _ => l,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        rest
+    };
     if let Some(svc) = compose {
         parsed
             .facets
@@ -333,8 +368,8 @@ pub fn interpret(first: &str, rest: &str, origin: &Origin) -> ParsedEvent {
             parsed.facets.push(("service".into(), FacetValue::Str(svc)));
         }
     }
-    refine_stack_message(&mut parsed, &rest);
-    if parsed.level == Level::Unknown && failure_text(&line, &rest) {
+    refine_stack_message(&mut parsed, &rest_clean);
+    if parsed.level == Level::Unknown && failure_text(&line, &rest_clean) {
         parsed.level = Level::Error;
     }
     apply_origin(&mut parsed, origin);
@@ -543,6 +578,17 @@ fn take_facet(parsed: &mut ParsedEvent, key: &str) -> Option<FacetValue> {
 /// Docker Compose prefix: `api_1 | message`. Requires a digit so ordinary
 /// `WARN | note` lines are not treated as service names.
 pub fn split_compose(line: &str) -> Option<(&str, &str)> {
+    let (name, body) = split_compose_preserve_indent(line)?;
+    let rest = body.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    Some((name, rest))
+}
+
+/// Like `split_compose`, but peels only one separator space after `|` so
+/// indented continuation lines keep their leading whitespace for stack folding.
+pub fn split_compose_preserve_indent(line: &str) -> Option<(&str, &str)> {
     let pipe = line.find('|')?;
     if pipe == 0
         || !line
@@ -565,11 +611,9 @@ pub fn split_compose(line: &str) -> Option<(&str, &str)> {
     if !name.chars().any(|c| c.is_ascii_digit()) || !name.chars().any(|c| c.is_ascii_alphabetic()) {
         return None;
     }
-    let rest = line[pipe + 1..].trim_start();
-    if rest.is_empty() {
-        return None;
-    }
-    Some((name, rest))
+    let after = &line[pipe + 1..];
+    let body = after.strip_prefix(' ').unwrap_or(after);
+    Some((name, body))
 }
 
 pub fn split_docker_ts(line: &str) -> Option<(i64, &str)> {
@@ -819,5 +863,29 @@ INFO next line
         assert_eq!(ev.level, Level::Error);
         assert!(ev.message.contains("colored failure"));
         assert!(!ev.message.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn folds_compose_prefixed_stacks_per_service() {
+        let raw = "\
+api_1 | ERROR handler broke
+api_1 | Traceback (most recent call last):
+api_1 |   File \"app.py\", line 10, in <module>
+api_1 |     main()
+api_1 | RuntimeError: boom
+billing_1 | INFO unrelated service line
+";
+        let (groups, off) = extract_groups(raw.as_bytes(), 0, false);
+        assert_eq!(off, raw.len() as u64);
+        assert_eq!(groups.len(), 2, "groups: {groups:?}");
+        assert_eq!(groups[0].span_lines, 5);
+        assert!(groups[0].rest.contains("RuntimeError: boom"));
+        assert!(groups[1].first.starts_with("billing_1 |"));
+        let ev = interpret(&groups[0].first, &groups[0].rest, &origin());
+        assert_eq!(ev.level, Level::Error);
+        assert!(ev
+            .facets
+            .iter()
+            .any(|(k, v)| k == "service" && v.display() == "api_1"));
     }
 }

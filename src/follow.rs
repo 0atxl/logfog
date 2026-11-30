@@ -103,7 +103,7 @@ pub async fn follow_command(
     };
     let file_id = {
         let mut eng = engine.write().unwrap_or_else(|e| e.into_inner());
-        match eng.ingest_bytes(origin, Vec::new()) {
+        match eng.ingest_live_bytes(origin, Vec::new()) {
             Ok(id) => id,
             Err(err) => {
                 eprintln!("logfog: {err:#}");
