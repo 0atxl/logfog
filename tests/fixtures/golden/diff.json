@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "left": "query.log",
+  "right": "drain.log",
+  "total": 9,
+  "truncated": false,
+  "remaining": 0,
+  "estimated_tokens": 0,
+  "redactions": {
+    "total": 0,
+    "by_kind": {}
+  },
+  "diffs": [
+    {
+      "template": "User <*> logged in from <*>",
+      "left": 0,
+      "right": 3,
+      "delta": 3
+    },
+    {
+      "template": "Failed password for <*> from <*>",
+      "left": 0,
+      "right": 2,
+      "delta": 2
+    },
+    {
+      "template": "disk full",
+      "left": 1,
+      "right": 0,
+      "delta": -1
+    },
+    {
+      "template": "health ok",
+      "left": 1,
+      "right": 0,
+      "delta": -1
+    },
+    {
+      "template": "missing widget",
+      "left": 1,
+      "right": 0,
+      "delta": -1
+    },
+    {
+      "template": "ping",
+      "left": 1,
+      "right": 0,
+      "delta": -1
+    },
+    {
+      "template": "plain text line with no special token",
+      "left": 1,
+      "right": 0,
+      "delta": -1
+    },
+    {
+      "template": "timeout retry",
+      "left": 1,
+      "right": 0,
+      "delta": -1
+    },
+    {
+      "template": "timeout talking to db",
+      "left": 1,
+      "right": 0,
+      "delta": -1
+    }
+  ]
+}

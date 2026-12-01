@@ -240,6 +240,7 @@ async fn query_events(State(st): State<AppState>, Query(args): Query<QArgs>) -> 
         query: &args.q,
         from_ns: args.from_ns,
         to_ns: args.to_ns,
+        after: None,
         offset: args.offset.unwrap_or(0),
         limit: args.limit.unwrap_or(200).min(5_000),
         token_budget: None,

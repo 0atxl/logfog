@@ -5,6 +5,10 @@
 //! and `2024-11-05` via `initialize`), and `Auto` lifecycle negotiation across
 //! every tool exported by `logfog mcp`.
 
+use logfog::contract::{
+    ContextResponse, MarkdownResponse, PatternsResponse, QueryResponse, SummaryResponse,
+    TraceResponse, SCHEMA_VERSION,
+};
 use logfog::types::estimate_tokens;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
@@ -12,7 +16,8 @@ use rmcp::model::{
 };
 use rmcp::service::{ClientLifecycleMode, ClientServiceExt, Peer, RoleClient};
 use rmcp::transport::TokioChildProcess;
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use tokio::process::Command;
 
@@ -53,8 +58,130 @@ fn parse_first_event_id(text: &str) -> u64 {
     panic!("no event id= found in output:\n{text}");
 }
 
+/// Validates a JSON value against a Draft 2020-12 JSON Schema emitted by `outputSchema`
+/// (`$defs`/`$ref`, `type`, `anyOf`, `properties`, `required`, `additionalProperties`,
+/// `items`, `minimum`, `maximum`, `enum`).
+fn validate_against_schema(root: &Value, schema: &Value, value: &Value, path: &str) {
+    let resolved = if let Some(ref_str) = schema.get("$ref").and_then(|v| v.as_str()) {
+        let name = ref_str
+            .strip_prefix("#/$defs/")
+            .unwrap_or_else(|| panic!("{path}: unsupported $ref {ref_str}"));
+        root.get("$defs")
+            .and_then(|d| d.get(name))
+            .unwrap_or_else(|| panic!("{path}: missing $defs/{name}"))
+    } else {
+        schema
+    };
+
+    if let Some(branches) = resolved.get("anyOf").and_then(|v| v.as_array()) {
+        let ok = branches.iter().any(|b| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                validate_against_schema(root, b, value, path);
+            }))
+            .is_ok()
+        });
+        assert!(
+            ok,
+            "{path}: value {value} matched none of anyOf branches {branches:?}"
+        );
+        return;
+    }
+
+    if let Some(expected_type) = resolved.get("type") {
+        let allowed: Vec<&str> = match expected_type {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(arr) => arr.iter().filter_map(|v| v.as_str()).collect(),
+            other => panic!("{path}: unexpected schema type {other}"),
+        };
+        let actual_ok = allowed.iter().any(|t| match *t {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            "null" => value.is_null(),
+            _ => false,
+        });
+        assert!(actual_ok, "{path}: expected type {allowed:?}, got {value}");
+    }
+
+    if let Some(enum_vals) = resolved.get("enum").and_then(|v| v.as_array()) {
+        assert!(
+            enum_vals.contains(value),
+            "{path}: value {value} not in enum {enum_vals:?}"
+        );
+    }
+
+    if let Some(min) = resolved.get("minimum").and_then(|v| v.as_f64()) {
+        if let Some(n) = value.as_f64() {
+            assert!(n >= min, "{path}: {n} < minimum {min}");
+        }
+    }
+    if let Some(max) = resolved.get("maximum").and_then(|v| v.as_f64()) {
+        if let Some(n) = value.as_f64() {
+            assert!(n <= max, "{path}: {n} > maximum {max}");
+        }
+    }
+
+    if let Some(obj) = value.as_object() {
+        if let Some(reqs) = resolved.get("required").and_then(|v| v.as_array()) {
+            for r in reqs {
+                let key = r.as_str().unwrap();
+                assert!(
+                    obj.contains_key(key),
+                    "{path}: missing required property '{key}' in {value}"
+                );
+            }
+        }
+        let props = resolved.get("properties").and_then(|v| v.as_object());
+        let addl = resolved.get("additionalProperties");
+        for (k, v) in obj {
+            let child_path = format!("{path}.{k}");
+            if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                validate_against_schema(root, prop_schema, v, &child_path);
+            } else if let Some(addl_schema) = addl {
+                if addl_schema == &Value::Bool(false) {
+                    panic!("{child_path}: additional property not allowed");
+                } else if addl_schema.is_object() {
+                    validate_against_schema(root, addl_schema, v, &child_path);
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = value.as_array() {
+        if let Some(item_schema) = resolved.get("items") {
+            for (idx, item) in arr.iter().enumerate() {
+                validate_against_schema(root, item_schema, item, &format!("{path}[{idx}]"));
+            }
+        }
+    }
+}
+
+fn assert_structured<T: serde::de::DeserializeOwned>(
+    res: &CallToolResult,
+    schemas: &HashMap<String, Value>,
+    tool_name: &str,
+) -> T {
+    let schema = schemas
+        .get(tool_name)
+        .unwrap_or_else(|| panic!("missing outputSchema for {tool_name}"));
+    let structured = res
+        .structured_content
+        .as_ref()
+        .unwrap_or_else(|| panic!("missing structuredContent on {tool_name}: {res:?}"));
+    assert_eq!(
+        structured["schema_version"], SCHEMA_VERSION,
+        "{tool_name} structuredContent missing schema_version"
+    );
+    validate_against_schema(schema, schema, structured, tool_name);
+    serde_json::from_value(structured.clone())
+        .unwrap_or_else(|e| panic!("{tool_name} structuredContent deserialize failed: {e}"))
+}
+
 async fn exercise_all_tools(peer: &Peer<RoleClient>) {
-    // 1. tools/list: deterministic order + read-only annotations on all 6 tools.
+    // 1. tools/list: deterministic order, read-only annotations, and Draft 2020-12 outputSchema on all 6 tools.
     let listed1 = peer.list_tools(None).await.expect("list_tools #1");
     let listed2 = peer.list_tools(None).await.expect("list_tools #2");
     let names1: Vec<&str> = listed1.tools.iter().map(|t| t.name.as_ref()).collect();
@@ -71,6 +198,7 @@ async fn exercise_all_tools(peer: &Peer<RoleClient>) {
             "logfog_markdown",
         ]
     );
+    let mut schemas = HashMap::new();
     for tool in &listed1.tools {
         let ann = tool
             .annotations
@@ -78,9 +206,23 @@ async fn exercise_all_tools(peer: &Peer<RoleClient>) {
             .unwrap_or_else(|| panic!("missing annotations on {}", tool.name));
         assert_eq!(ann.read_only_hint, Some(true), "{}", tool.name);
         assert_eq!(ann.open_world_hint, Some(false), "{}", tool.name);
+        let out_schema = tool
+            .output_schema
+            .as_ref()
+            .unwrap_or_else(|| panic!("missing outputSchema on {}", tool.name));
+        let out_val = Value::Object(out_schema.as_ref().clone());
+        assert_eq!(out_val["type"], "object", "{}", tool.name);
+        assert!(
+            out_val["$schema"]
+                .as_str()
+                .is_some_and(|s| s.contains("2020-12")),
+            "expected Draft 2020-12 schema on {}: {out_val}",
+            tool.name
+        );
+        schemas.insert(tool.name.to_string(), out_val);
     }
 
-    // 2. logfog_summary (< 500 tokens)
+    // 2. logfog_summary (< 500 tokens + structuredContent validated against outputSchema)
     let summary = peer
         .call_tool(CallToolRequestParams::new("logfog_summary").with_arguments(args_obj(json!({}))))
         .await
@@ -97,6 +239,9 @@ async fn exercise_all_tools(peer: &Peer<RoleClient>) {
         "summary exceeded 500 tokens: {}",
         estimate_tokens(summary_text)
     );
+    let summary_data: SummaryResponse = assert_structured(&summary, &schemas, "logfog_summary");
+    assert_eq!(summary_data.total, 242);
+    assert_eq!(summary_data.next_cursor, 242);
 
     // 3. logfog_patterns
     let patterns = peer
@@ -112,8 +257,11 @@ async fn exercise_all_tools(peer: &Peer<RoleClient>) {
         patterns_text.contains("count\terrors\ttemplate"),
         "{patterns_text}"
     );
+    let patterns_data: PatternsResponse = assert_structured(&patterns, &schemas, "logfog_patterns");
+    assert!(patterns_data.patterns.len() <= 5);
+    assert_eq!(patterns_data.next_cursor, 242);
 
-    // 4. logfog_query (valid)
+    // 4. logfog_query (valid + after cursor + token_budget)
     let query = peer
         .call_tool(
             CallToolRequestParams::new("logfog_query")
@@ -125,6 +273,33 @@ async fn exercise_all_tools(peer: &Peer<RoleClient>) {
     let query_text = first_text(&query);
     assert!(query_text.contains("total=31"), "{query_text}");
     let event_id = parse_first_event_id(query_text);
+    let query_data: QueryResponse = assert_structured(&query, &schemas, "logfog_query");
+    assert_eq!(query_data.total, 31);
+    assert_eq!(query_data.next_cursor, 242);
+    assert_eq!(query_data.events[0].id as u64, event_id);
+    assert_eq!(query_data.events[0].seq, event_id + 1);
+
+    let budgeted_query = peer
+        .call_tool(
+            CallToolRequestParams::new("logfog_query").with_arguments(args_obj(json!({
+                "q": "level:error",
+                "limit": 40,
+                "token_budget": 120,
+                "after": 100
+            }))),
+        )
+        .await
+        .expect("call budgeted logfog_query");
+    assert_ne!(budgeted_query.is_error, Some(true), "{budgeted_query:?}");
+    let bq_text = first_text(&budgeted_query);
+    assert!(
+        estimate_tokens(bq_text) <= 125,
+        "budgeted query exceeded budget: {}",
+        estimate_tokens(bq_text)
+    );
+    let bq_data: QueryResponse = assert_structured(&budgeted_query, &schemas, "logfog_query");
+    assert!(bq_data.events.iter().all(|e| e.seq > 100));
+    assert_eq!(bq_data.next_cursor, 242);
 
     // 5. logfog_trace
     let trace = peer
@@ -138,6 +313,8 @@ async fn exercise_all_tools(peer: &Peer<RoleClient>) {
     let trace_text = first_text(&trace);
     assert!(trace_text.contains("trace tr-0 events=2"), "{trace_text}");
     assert!(trace_text.contains("id="), "{trace_text}");
+    let trace_data: TraceResponse = assert_structured(&trace, &schemas, "logfog_trace");
+    assert_eq!(trace_data.total, 2);
 
     // 6. logfog_context
     let ctx = peer
@@ -151,6 +328,8 @@ async fn exercise_all_tools(peer: &Peer<RoleClient>) {
     let ctx_text = first_text(&ctx);
     assert!(ctx_text.contains("--- event"), "{ctx_text}");
     assert!(ctx_text.contains(&format!("id={event_id} ")), "{ctx_text}");
+    let ctx_data: ContextResponse = assert_structured(&ctx, &schemas, "logfog_context");
+    assert_eq!(ctx_data.event.id as u64, event_id);
 
     // 7. logfog_markdown
     let md = peer
@@ -164,6 +343,9 @@ async fn exercise_all_tools(peer: &Peer<RoleClient>) {
     let md_text = first_text(&md);
     assert!(md_text.starts_with("## "), "{md_text}");
     assert!(md_text.contains("### context"), "{md_text}");
+    let md_data: MarkdownResponse = assert_structured(&md, &schemas, "logfog_markdown");
+    assert_eq!(md_data.id as u64, event_id);
+    assert_eq!(md_data.markdown, md_text);
 
     // 8. Tool failures must return isError: true (not a JSON-RPC protocol error).
     let invalid = peer

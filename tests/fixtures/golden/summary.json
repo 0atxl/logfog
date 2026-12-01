@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "total": 7,
+  "files": 1,
+  "payload_bytes": 597,
+  "index_bytes": 224,
+  "resident_bytes": 0,
+  "tmin_ns": 1794744000000000000,
+  "tmax_ns": 1794744003000000000,
+  "levels": {
+    "error": 3,
+    "info": 2,
+    "unknown": 1,
+    "warn": 1
+  },
+  "top_error_templates": [
+    {
+      "id": 2,
+      "template": "disk full",
+      "count": 1,
+      "error_count": 1
+    },
+    {
+      "id": 5,
+      "template": "missing widget",
+      "count": 1,
+      "error_count": 1
+    },
+    {
+      "id": 0,
+      "template": "timeout talking to db",
+      "count": 1,
+      "error_count": 1
+    }
+  ],
+  "anomalies": [],
+  "sources": [
+    "query.log"
+  ],
+  "truncated": false,
+  "remaining": 0,
+  "estimated_tokens": 0,
+  "next_cursor": 7,
+  "cursor_reset": false,
+  "redactions": {
+    "total": 0,
+    "by_kind": {}
+  }
+}

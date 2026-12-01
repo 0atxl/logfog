@@ -16,7 +16,8 @@ fn bin() -> Command {
 #[test]
 fn subcommands_accept_help() {
     for cmd in [
-        "summary", "patterns", "query", "trace", "ui", "tui", "mcp", "markdown", "diff", "run",
+        "summary", "patterns", "query", "trace", "context", "ui", "tui", "mcp", "markdown", "diff",
+        "run",
     ] {
         bin().args([cmd, "--help"]).assert().success();
     }
@@ -28,13 +29,13 @@ fn summary_patterns_query_trace_text_and_json() {
     let log = log.to_str().unwrap();
 
     bin().args(["summary", log]).assert().success();
-    assert_json(bin().args(["summary", "--json", log]).assert().success());
+    assert_json_obj(bin().args(["summary", "--json", log]).assert().success());
 
     bin().args(["patterns", log]).assert().success();
-    assert_json(bin().args(["patterns", "--json", log]).assert().success());
+    assert_json_obj(bin().args(["patterns", "--json", log]).assert().success());
 
     bin().args(["query", "level:error", log]).assert().success();
-    assert_json(
+    assert_json_obj(
         bin()
             .args(["query", "--json", "level:error", log])
             .assert()
@@ -42,33 +43,50 @@ fn summary_patterns_query_trace_text_and_json() {
     );
 
     bin().args(["trace", "abc", log]).assert().success();
-    assert_json(
+    assert_json_obj(
         bin()
             .args(["trace", "--json", "abc", log])
             .assert()
             .success(),
     );
+
+    bin().args(["context", "--id", "0", log]).assert().success();
+    assert_json_obj(
+        bin()
+            .args(["context", "--json", "--id", "0", log])
+            .assert()
+            .success(),
+    );
+
     bin()
         .args(["markdown", "--id", "0", log])
         .assert()
         .success();
-    bin()
-        .args([
-            "diff",
-            "--json",
-            log,
-            fixture("drain.log").to_str().unwrap(),
-        ])
-        .assert()
-        .success();
+    assert_json_obj(
+        bin()
+            .args(["markdown", "--json", "--id", "0", log])
+            .assert()
+            .success(),
+    );
+    assert_json_obj(
+        bin()
+            .args([
+                "diff",
+                "--json",
+                log,
+                fixture("drain.log").to_str().unwrap(),
+            ])
+            .assert()
+            .success(),
+    );
 }
 
-fn assert_json(result: assert_cmd::assert::Assert) {
+fn assert_json_obj(result: assert_cmd::assert::Assert) {
     let out = String::from_utf8_lossy(&result.get_output().stdout);
-    assert!(
-        out.trim_start().starts_with('{') || out.trim_start().starts_with('['),
-        "{out}"
-    );
+    let val: serde_json::Value =
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert!(val.is_object(), "expected JSON object, got {out}");
+    assert_eq!(val["schema_version"], 1, "missing schema_version in {out}");
 }
 
 fn exchange(

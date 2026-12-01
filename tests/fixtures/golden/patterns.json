@@ -1,0 +1,218 @@
+{
+  "schema_version": 1,
+  "total": 7,
+  "truncated": false,
+  "remaining": 0,
+  "estimated_tokens": 0,
+  "next_cursor": 7,
+  "cursor_reset": false,
+  "redactions": {
+    "total": 0,
+    "by_kind": {}
+  },
+  "patterns": [
+    {
+      "id": 2,
+      "template": "disk full",
+      "count": 1,
+      "levels": {
+        "error": 1
+      },
+      "first": "2026-11-15T12:00:02.000Z",
+      "last": "2026-11-15T12:00:02.000Z",
+      "spike": null,
+      "spark": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "id": 1,
+      "template": "health ok",
+      "count": 1,
+      "levels": {
+        "info": 1
+      },
+      "first": "2026-11-15T12:00:01.000Z",
+      "last": "2026-11-15T12:00:01.000Z",
+      "spike": null,
+      "spark": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "id": 5,
+      "template": "missing widget",
+      "count": 1,
+      "levels": {
+        "error": 1
+      },
+      "first": "2026-11-15T12:00:03.000Z",
+      "last": "2026-11-15T12:00:03.000Z",
+      "spike": null,
+      "spark": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "id": 4,
+      "template": "ping",
+      "count": 1,
+      "levels": {
+        "info": 1
+      },
+      "first": "2026-11-15T12:00:03.000Z",
+      "last": "2026-11-15T12:00:03.000Z",
+      "spike": null,
+      "spark": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "id": 6,
+      "template": "plain text line with no special token",
+      "count": 1,
+      "levels": {
+        "unknown": 1
+      },
+      "first": "2026-11-15T12:00:03.000Z",
+      "last": "2026-11-15T12:00:03.000Z",
+      "spike": null,
+      "spark": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "id": 3,
+      "template": "timeout retry",
+      "count": 1,
+      "levels": {
+        "warn": 1
+      },
+      "first": "2026-11-15T12:00:03.000Z",
+      "last": "2026-11-15T12:00:03.000Z",
+      "spike": null,
+      "spark": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "id": 0,
+      "template": "timeout talking to db",
+      "count": 1,
+      "levels": {
+        "error": 1
+      },
+      "first": "2026-11-15T12:00:00.000Z",
+      "last": "2026-11-15T12:00:00.000Z",
+      "spike": null,
+      "spark": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    }
+  ]
+}

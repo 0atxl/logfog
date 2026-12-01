@@ -1,10 +1,16 @@
 //! Dual-era MCP server (`2026-07-28` + legacy `initialize`) over stdio (`logfog mcp`).
 //!
-//! Built on the official `rmcp` SDK. Tools are read-only and return counts,
-//! templates, and token-budgeted lines. `logfog_summary` stays under 500 tokens
-//! so an agent can orient itself before pulling raw lines.
+//! Built on the official `rmcp` SDK. Tools are read-only and share the unified
+//! `crate::contract` response structs (`structuredContent` + JSON Schema 2020-12
+//! `outputSchema` + concise text `content`). `logfog_summary` defaults to under
+//! 500 tokens so an agent can orient itself before pulling raw lines.
 
-use crate::engine::{render_summary, ContextView, Engine, EventPreview, PatternRow, Summary};
+use crate::contract::{
+    self, BudgetMode, ContextOpts, ContextResponse, MarkdownOpts, MarkdownResponse, PatternsOpts,
+    PatternsResponse, QueryOpts, QueryResponse, SummaryOpts, SummaryResponse, TraceOpts,
+    TraceResponse, DEFAULT_MCP_TOOL_BUDGET, DEFAULT_SUMMARY_BUDGET,
+};
+use crate::engine::Engine;
 use crate::types::estimate_tokens;
 use anyhow::{anyhow, Result};
 use rmcp::model::{
@@ -27,6 +33,14 @@ impl LogFogMcp {
     pub fn new(engine: Arc<RwLock<Engine>>) -> Self {
         Self { engine }
     }
+}
+
+/// Structured outcome returned by a single MCP tool execution.
+#[derive(Debug, Clone)]
+pub struct McpToolOutcome {
+    pub text: String,
+    pub structured: Value,
+    pub redactions: u64,
 }
 
 impl ServerHandler for LogFogMcp {
@@ -70,17 +84,19 @@ impl ServerHandler for LogFogMcp {
         let args = Value::Object(request.arguments.unwrap_or_default());
         let outcome = tokio::task::spawn_blocking(move || {
             let guard = engine.read().unwrap_or_else(|err| err.into_inner());
-            call_tool_text(&guard, &name, &args)
+            call_tool_structured(&guard, &name, &args)
         })
         .await
         .map_err(|err| McpError::internal_error(format!("tool worker failed: {err}"), None))?;
 
         let result = match outcome {
-            Ok(text) => {
-                let tokens = estimate_tokens(&text);
+            Ok(out) => {
+                let tokens = estimate_tokens(&out.text);
                 let mut meta = MetaObject::new();
                 meta.insert("estimated_tokens".into(), json!(tokens));
-                let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
+                meta.insert("redactions".into(), json!(out.redactions));
+                let mut res = CallToolResult::success(vec![ContentBlock::text(out.text)]);
+                res.structured_content = Some(out.structured);
                 res.meta = Some(meta);
                 res
             }
@@ -119,28 +135,47 @@ where
 }
 
 pub fn call_tool_text(engine: &Engine, name: &str, args: &Value) -> Result<String> {
+    Ok(call_tool_structured(engine, name, args)?.text)
+}
+
+pub fn call_tool_structured(engine: &Engine, name: &str, args: &Value) -> Result<McpToolOutcome> {
     match name {
-        "logfog_summary" => {
-            let q = args.get("q").and_then(|v| v.as_str()).unwrap_or("");
-            engine.summary_text(q, 500)
-        }
-        "logfog_patterns" => patterns_text(engine, args),
-        "logfog_query" => query_text(engine, args),
-        "logfog_trace" => trace_text(engine, args),
-        "logfog_context" => context_text(engine, args),
-        "logfog_markdown" => {
-            let id = args
-                .get("id")
-                .and_then(|v| v.as_u64())
-                .ok_or_else(|| anyhow!("logfog_markdown requires id"))? as u32;
-            let n = args.get("lines").and_then(|v| v.as_u64()).unwrap_or(20) as u32;
-            crate::engine::to_markdown(engine, id, n)
-        }
+        "logfog_summary" => summary_call(engine, args),
+        "logfog_patterns" => patterns_call(engine, args),
+        "logfog_query" => query_call(engine, args),
+        "logfog_trace" => trace_call(engine, args),
+        "logfog_context" => context_call(engine, args),
+        "logfog_markdown" => markdown_call(engine, args),
         other => Err(anyhow!("unknown tool {other}")),
     }
 }
 
-fn patterns_text(engine: &Engine, args: &Value) -> Result<String> {
+fn summary_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
+    let q = args.get("q").and_then(|v| v.as_str()).unwrap_or("");
+    let after = args.get("after").and_then(|v| v.as_u64());
+    let budget = args
+        .get("token_budget")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_SUMMARY_BUDGET);
+    let out = contract::build_summary(
+        engine,
+        SummaryOpts {
+            query: q,
+            after,
+            budget: Some(budget),
+            mode: BudgetMode::Mcp,
+        },
+    )?;
+    let redactions = out.data.redactions.total;
+    Ok(McpToolOutcome {
+        text: out.text,
+        structured: serde_json::to_value(&out.data)?,
+        redactions,
+    })
+}
+
+fn patterns_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
     let level = args.get("level").and_then(|v| v.as_str());
     let service = args.get("service").and_then(|v| v.as_str());
     let mut parts = Vec::new();
@@ -155,70 +190,93 @@ fn patterns_text(engine: &Engine, args: &Value) -> Result<String> {
     }
     let sort = args.get("sort").and_then(|v| v.as_str()).unwrap_or("count");
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-    let rows = engine.patterns(&parts.join(" "), sort)?;
-    Ok(render_patterns(&rows, limit))
-}
-
-fn query_text(engine: &Engine, args: &Value) -> Result<String> {
-    let q = args.get("q").and_then(|v| v.as_str()).unwrap_or("");
-    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
+    let after = args.get("after").and_then(|v| v.as_u64());
     let budget = args
         .get("token_budget")
         .and_then(|v| v.as_u64())
-        .unwrap_or(2_000) as usize;
-    let page = engine.query_page(crate::engine::PageQuery {
-        query: q,
-        from_ns: None,
-        to_ns: None,
-        offset: 0,
-        limit: limit.min(200),
-        token_budget: Some(budget),
-        dedup: true,
-        newest_first: args
-            .get("newest_first")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true),
-    })?;
-    let mut lines = vec![format!(
-        "total={} returned={} truncated={} tokens={}",
-        page.total,
-        page.events.len(),
-        page.truncated,
-        page.estimated_tokens
-    )];
-    for ev in &page.events {
-        lines.push(format_event_line(ev));
-    }
-    if page.truncated {
-        lines.push(format!(
-            "truncated, {} more. Narrow the query or raise token_budget.",
-            page.remaining
-        ));
-    }
-    Ok(cap_tokens(&lines.join("\n"), budget))
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_MCP_TOOL_BUDGET);
+    let query = parts.join(" ");
+    let out = contract::build_patterns(
+        engine,
+        PatternsOpts {
+            query: &query,
+            sort,
+            after,
+            limit: Some(limit),
+            budget: Some(budget),
+            mode: BudgetMode::Mcp,
+        },
+    )?;
+    let redactions = out.data.redactions.total;
+    Ok(McpToolOutcome {
+        text: out.text,
+        structured: serde_json::to_value(&out.data)?,
+        redactions,
+    })
 }
 
-fn trace_text(engine: &Engine, args: &Value) -> Result<String> {
+fn query_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
+    let q = args.get("q").and_then(|v| v.as_str()).unwrap_or("");
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
+    let after = args.get("after").and_then(|v| v.as_u64());
+    let budget = args
+        .get("token_budget")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_MCP_TOOL_BUDGET);
+    let newest_first = args
+        .get("newest_first")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let out = contract::build_query(
+        engine,
+        QueryOpts {
+            query: q,
+            after,
+            offset: 0,
+            limit: limit.min(200),
+            dedup: true,
+            newest_first,
+            budget: Some(budget),
+            mode: BudgetMode::Mcp,
+        },
+    )?;
+    let redactions = out.data.redactions.total;
+    Ok(McpToolOutcome {
+        text: out.text,
+        structured: serde_json::to_value(&out.data)?,
+        redactions,
+    })
+}
+
+fn trace_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
     let id = args
         .get("id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("logfog_trace requires id"))?;
-    let events = engine.trace(id);
     let budget = args
         .get("token_budget")
         .and_then(|v| v.as_u64())
-        .unwrap_or(2_000) as usize;
-    let mut lines = vec![format!("trace {id} events={}", events.len())];
-    for ev in &events {
-        lines.push(format_event_line(ev));
-    }
-    if events.is_empty() {
-        lines.push("no events carried that trace, request, or correlation id".into());
-    }
-    Ok(cap_tokens(&lines.join("\n"), budget))
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_MCP_TOOL_BUDGET);
+    let out = contract::build_trace(
+        engine,
+        TraceOpts {
+            id,
+            budget: Some(budget),
+            mode: BudgetMode::Mcp,
+        },
+    )?;
+    let redactions = out.data.redactions.total;
+    Ok(McpToolOutcome {
+        text: out.text,
+        structured: serde_json::to_value(&out.data)?,
+        redactions,
+    })
 }
 
-fn context_text(engine: &Engine, args: &Value) -> Result<String> {
+fn context_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
     let id = args.get("id").and_then(|v| v.as_u64()).map(|n| n as u32);
     let file_id = args
         .get("file_id")
@@ -234,91 +292,70 @@ fn context_text(engine: &Engine, args: &Value) -> Result<String> {
     let budget = args
         .get("token_budget")
         .and_then(|v| v.as_u64())
-        .unwrap_or(2_000) as usize;
-    let ctx = engine.context(id, file_id, offset, line, n)?;
-    Ok(cap_tokens(&render_context(&ctx), budget))
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_MCP_TOOL_BUDGET);
+    let out = contract::build_context(
+        engine,
+        ContextOpts {
+            id,
+            file_id,
+            offset,
+            line,
+            lines: n,
+            budget: Some(budget),
+            mode: BudgetMode::Mcp,
+        },
+    )?;
+    let redactions = out.data.redactions.total;
+    Ok(McpToolOutcome {
+        text: out.text,
+        structured: serde_json::to_value(&out.data)?,
+        redactions,
+    })
 }
 
-fn format_event_line(ev: &EventPreview) -> String {
-    let ts = ev.ts.clone().unwrap_or_else(|| "-".into());
-    let svc = if ev.service.is_empty() {
-        "-".into()
-    } else {
-        ev.service.clone()
-    };
-    format!(
-        "id={} file={} line={} offset={} {ts} {} {svc} {}",
-        ev.id, ev.file_id, ev.line, ev.offset, ev.level, ev.message
-    )
+fn markdown_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
+    let id = args
+        .get("id")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow!("logfog_markdown requires id"))? as u32;
+    let n = args.get("lines").and_then(|v| v.as_u64()).unwrap_or(20) as u32;
+    let budget = args
+        .get("token_budget")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(DEFAULT_MCP_TOOL_BUDGET);
+    let out = contract::build_markdown(
+        engine,
+        MarkdownOpts {
+            id: Some(id),
+            file_id: None,
+            offset: None,
+            line: None,
+            lines: n,
+            budget: Some(budget),
+            mode: BudgetMode::Mcp,
+        },
+    )?;
+    let redactions = out.data.redactions.total;
+    Ok(McpToolOutcome {
+        text: out.text,
+        structured: serde_json::to_value(&out.data)?,
+        redactions,
+    })
 }
 
-fn render_patterns(rows: &[PatternRow], limit: usize) -> String {
-    let mut lines = vec!["count\terrors\ttemplate".into()];
-    for row in rows.iter().take(limit) {
-        let errors = row.levels.get("error").copied().unwrap_or(0)
-            + row.levels.get("fatal").copied().unwrap_or(0);
-        let spike = row.spike.as_deref().unwrap_or("");
-        lines.push(format!(
-            "{}\t{}\t{}{}",
-            row.count,
-            errors,
-            row.template,
-            if spike.is_empty() {
-                String::new()
-            } else {
-                format!("  [{spike}]")
-            }
-        ));
-    }
-    if rows.is_empty() {
-        lines.push("(no templates)".into());
-    }
-    lines.join("\n")
-}
-
-fn render_context(ctx: &ContextView) -> String {
-    let ev = &ctx.event;
-    let mut lines = vec![
-        format!(
-            "id={} file={} line={} offset={} level={} service={}",
-            ev.id, ev.file_id, ev.line, ev.offset, ev.level, ev.service
-        ),
-        format!("message {}", ev.message),
-        "--- before".into(),
-    ];
-    lines.extend(ctx.before.iter().cloned());
-    lines.push("--- event".into());
-    lines.push(ctx.event_text.clone());
-    lines.push("--- after".into());
-    lines.extend(ctx.after.iter().cloned());
-    if !ctx.stack.is_empty() {
-        lines.push("--- stack".into());
-        lines.push(ctx.stack.clone());
-    }
-    lines.push("--- facets".into());
-    for (k, v) in &ev.facets {
-        lines.push(format!("{k}={v}"));
-    }
-    lines.join("\n")
-}
-
-fn cap_tokens(text: &str, max_tokens: usize) -> String {
-    if estimate_tokens(text) <= max_tokens {
-        return text.to_string();
-    }
-    let mut end = max_tokens.saturating_mul(4).min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut clipped = text[..end].to_string();
-    clipped.push_str("\n…truncated");
-    clipped
-}
-
-pub fn summary_token_guard(engine: &Engine) -> Result<(Summary, String)> {
-    let summary = engine.summary("")?;
-    let text = render_summary(&summary, 500);
-    Ok((summary, text))
+pub fn summary_token_guard(engine: &Engine) -> Result<(SummaryResponse, String)> {
+    let out = contract::build_summary(
+        engine,
+        SummaryOpts {
+            query: "",
+            after: None,
+            budget: Some(DEFAULT_SUMMARY_BUDGET),
+            mode: BudgetMode::Mcp,
+        },
+    )?;
+    Ok((out.data, out.text))
 }
 
 fn readonly_annotations() -> ToolAnnotations {
@@ -337,19 +374,22 @@ pub fn tool_defs() -> Vec<Tool> {
     vec![
         Tool::new(
             "logfog_summary",
-            "Totals, time span, severity breakdown, top 10 error templates, and anomaly windows. Under 500 tokens.",
+            "Totals, time span, severity breakdown, top 10 error templates, and anomaly windows. Under 500 tokens by default.",
             schema_obj(json!({
                 "type": "object",
                 "properties": {
-                    "q": { "type": "string", "description": "Optional filter using LogFog query syntax" }
+                    "q": { "type": "string", "description": "Optional filter using LogFog query syntax" },
+                    "after": { "type": "integer", "minimum": 0, "description": "Only summarize events with monotonic seq > after" },
+                    "token_budget": { "type": "integer", "minimum": 1, "description": "Maximum response token budget (default 500)" }
                 },
                 "additionalProperties": false
             })),
         )
+        .with_raw_output_schema(contract::output_schema::<SummaryResponse>())
         .with_annotations(ann.clone()),
         Tool::new(
             "logfog_patterns",
-            "Drain templates with counts, severity, and spike notes. Filter with level, service, or q.",
+            "Drain templates with counts, severity, and spike notes. Filter with level, service, q, or after cursor.",
             schema_obj(json!({
                 "type": "object",
                 "properties": {
@@ -357,11 +397,14 @@ pub fn tool_defs() -> Vec<Tool> {
                     "service": { "type": "string" },
                     "q": { "type": "string" },
                     "sort": { "type": "string", "enum": ["count", "spike", "rare"] },
-                    "limit": { "type": "integer" }
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "after": { "type": "integer", "minimum": 0 },
+                    "token_budget": { "type": "integer", "minimum": 1 }
                 },
                 "additionalProperties": false
             })),
         )
+        .with_raw_output_schema(contract::output_schema::<PatternsResponse>())
         .with_annotations(ann.clone()),
         Tool::new(
             "logfog_query",
@@ -370,13 +413,15 @@ pub fn tool_defs() -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "q": { "type": "string" },
-                    "limit": { "type": "integer" },
-                    "token_budget": { "type": "integer" },
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "after": { "type": "integer", "minimum": 0 },
+                    "token_budget": { "type": "integer", "minimum": 1 },
                     "newest_first": { "type": "boolean" }
                 },
                 "additionalProperties": false
             })),
         )
+        .with_raw_output_schema(contract::output_schema::<QueryResponse>())
         .with_annotations(ann.clone()),
         Tool::new(
             "logfog_trace",
@@ -385,12 +430,13 @@ pub fn tool_defs() -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string" },
-                    "token_budget": { "type": "integer" }
+                    "token_budget": { "type": "integer", "minimum": 1 }
                 },
                 "required": ["id"],
                 "additionalProperties": false
             })),
         )
+        .with_raw_output_schema(contract::output_schema::<TraceResponse>())
         .with_annotations(ann.clone()),
         Tool::new(
             "logfog_context",
@@ -398,16 +444,17 @@ pub fn tool_defs() -> Vec<Tool> {
             schema_obj(json!({
                 "type": "object",
                 "properties": {
-                    "id": { "type": "integer" },
-                    "file_id": { "type": "integer" },
-                    "line": { "type": "integer" },
-                    "offset": { "type": "integer" },
-                    "lines": { "type": "integer" },
-                    "token_budget": { "type": "integer" }
+                    "id": { "type": "integer", "minimum": 0 },
+                    "file_id": { "type": "integer", "minimum": 0 },
+                    "line": { "type": "integer", "minimum": 1 },
+                    "offset": { "type": "integer", "minimum": 0 },
+                    "lines": { "type": "integer", "minimum": 0 },
+                    "token_budget": { "type": "integer", "minimum": 1 }
                 },
                 "additionalProperties": false
             })),
         )
+        .with_raw_output_schema(contract::output_schema::<ContextResponse>())
         .with_annotations(ann.clone()),
         Tool::new(
             "logfog_markdown",
@@ -415,13 +462,15 @@ pub fn tool_defs() -> Vec<Tool> {
             schema_obj(json!({
                 "type": "object",
                 "properties": {
-                    "id": { "type": "integer" },
-                    "lines": { "type": "integer" }
+                    "id": { "type": "integer", "minimum": 0 },
+                    "lines": { "type": "integer", "minimum": 0 },
+                    "token_budget": { "type": "integer", "minimum": 1 }
                 },
                 "required": ["id"],
                 "additionalProperties": false
             })),
         )
+        .with_raw_output_schema(contract::output_schema::<MarkdownResponse>())
         .with_annotations(ann),
     ]
 }

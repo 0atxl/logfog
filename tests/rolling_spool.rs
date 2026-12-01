@@ -252,6 +252,10 @@ fn run_restart_resets_generation_and_append_keeps_history() {
         .args(["diff", "--json", "dev", "other"])
         .assert()
         .success();
-    let rows: serde_json::Value = serde_json::from_slice(&diff.get_output().stdout).unwrap();
-    assert!(rows.as_array().is_some_and(|a| !a.is_empty()), "{rows}");
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff.get_output().stdout).unwrap();
+    assert_eq!(diff_json["schema_version"], 1, "{diff_json}");
+    assert!(
+        diff_json["diffs"].as_array().is_some_and(|a| !a.is_empty()),
+        "{diff_json}"
+    );
 }

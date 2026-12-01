@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": 0,
+  "seq": 1,
+  "file_id": 0,
+  "line": 1,
+  "offset": 0,
+  "truncated": false,
+  "remaining": 0,
+  "estimated_tokens": 0,
+  "redactions": {
+    "total": 0,
+    "by_kind": {}
+  },
+  "markdown": "## error api timeout talking to db\n\n- file_id: 0\n- line: 1\n- offset: 0\n- time: 2026-11-15T12:00:00.000Z (parsed)\n\n### context\n\n```text\n{\"level\":\"error\",\"time\":\"2026-11-15T12:00:00Z\",\"msg\":\"timeout talking to db\",\"service\":\"api\",\"status\":503,\"req_id\":\"r1\",\"trace_id\":\"abc\"}\n{\"level\":\"info\",\"time\":\"2026-11-15T12:00:01Z\",\"msg\":\"health ok\",\"service\":\"healthcheck\",\"status\":200}\n{\"level\":\"error\",\"time\":\"2026-11-15T12:00:02Z\",\"msg\":\"disk full\",\"service\":\"api\",\"status\":500}\n```\n\n### trace abc\n\n- file 0 line 1 2026-11-15T12:00:00.000Z api timeout talking to db\n"
+}

@@ -164,6 +164,13 @@ pub struct Record {
     pub template_id: u32,
 }
 
+impl Record {
+    /// 1-based monotonic sequence number across the engine (`id + 1`).
+    pub fn seq(&self) -> u64 {
+        u64::from(self.id) + 1
+    }
+}
+
 pub struct Interner {
     values: Vec<String>,
     buckets: HashMap<u64, Vec<u32>>,
@@ -339,6 +346,9 @@ pub struct IndexedFile {
     pub has_ansi: bool,
     /// Lowest logical offset still available on disk for this file.
     pub min_retained_offset: u64,
+    /// Lowest logical offset when this file was first opened (non-zero if a rolling
+    /// spool had already evicted segments before this process attached).
+    pub initial_min_retained_offset: u64,
     /// Live (non-evicted) event IDs belonging to this file in offset order.
     pub events: VecDeque<u32>,
 }
@@ -357,10 +367,14 @@ pub struct LogIndex {
     pub min_ts: i64,
     pub max_ts: i64,
     pub events_with_ts: u64,
-    /// Monotonic total events ever appended (IDs are `0..count`).
+    /// Monotonic total events ever appended (IDs are `0..count`, 1-based seqs `1..=count`).
     count: u32,
     /// Number of currently live (non-evicted) events.
     live_events: u32,
+    /// Highest 1-based `seq` ever evicted by rolling spool rotation.
+    evicted_max_seq: u64,
+    /// High-watermark `seq` at the most recent session generation reset (`evict_all_for_file`).
+    last_reset_seq: u64,
 }
 
 impl LogIndex {
@@ -380,6 +394,8 @@ impl LogIndex {
             events_with_ts: 0,
             count: 0,
             live_events: 0,
+            evicted_max_seq: 0,
+            last_reset_seq: 0,
         }
     }
 
@@ -410,6 +426,27 @@ impl LogIndex {
         self.count
     }
 
+    /// Highest 1-based `seq` assigned so far (`0` when empty).
+    pub fn high_watermark_seq(&self) -> u64 {
+        u64::from(self.count)
+    }
+
+    /// Highest 1-based `seq` evicted due to rolling spool rotation.
+    pub fn evicted_max_seq(&self) -> u64 {
+        self.evicted_max_seq
+    }
+
+    /// High-watermark `seq` recorded when a session generation reset occurred.
+    pub fn last_reset_seq(&self) -> u64 {
+        self.last_reset_seq
+    }
+
+    /// True if any attached source opened on an already-rolled spool (`min_retained_offset > 0`),
+    /// meaning cross-process integer `seq` cursors cannot be mapped onto prior evicted bytes.
+    pub fn has_pre_evicted_source(&self) -> bool {
+        self.files.iter().any(|f| f.initial_min_retained_offset > 0)
+    }
+
     pub fn live_count(&self) -> u32 {
         self.live_events
     }
@@ -420,15 +457,28 @@ impl LogIndex {
 
     /// All currently live (non-evicted) event IDs in monotonic order.
     pub fn live_ids(&self) -> Vec<u32> {
+        self.live_ids_after(0)
+    }
+
+    /// Currently live event IDs with 1-based `seq > min_seq_exclusive`, in monotonic order.
+    pub fn live_ids_after(&self, min_seq_exclusive: u64) -> Vec<u32> {
         let mut out = Vec::with_capacity(self.live_events as usize);
         for (block, &first) in self.blocks.iter().zip(self.block_first.iter()) {
             if block.evicted {
                 continue;
             }
+            let block_last_seq = u64::from(first).saturating_add(block.entries.len() as u64);
+            if block_last_seq <= min_seq_exclusive {
+                continue;
+            }
             let min_off = self.files[block.file_id as usize].min_retained_offset;
             for (slot, p) in block.entries.iter().enumerate() {
+                let id = first + slot as u32;
+                if u64::from(id) < min_seq_exclusive {
+                    continue;
+                }
                 if block.base_offset + u64::from(p.offset_delta) >= min_off {
-                    out.push(first + slot as u32);
+                    out.push(id);
                 }
             }
         }
@@ -496,6 +546,12 @@ impl LogIndex {
         id
     }
 
+    /// Record that unindexed bytes were evicted before this reader could consume them,
+    /// invalidating any cursor at or before the current high-watermark.
+    pub fn note_evicted_gap(&mut self) {
+        self.last_reset_seq = self.last_reset_seq.max(u64::from(self.count));
+    }
+
     /// Evict all blocks for `file_id` whose bytes fall completely before `min_offset`.
     pub fn evict_file_before(&mut self, file_id: u32, min_offset: u64) -> usize {
         if let Some(file) = self.files.get_mut(file_id as usize) {
@@ -523,6 +579,7 @@ impl LogIndex {
 
     /// Evict every indexed event belonging to `file_id` (used on session generation reset).
     pub fn evict_all_for_file(&mut self, file_id: u32) -> usize {
+        self.last_reset_seq = self.last_reset_seq.max(u64::from(self.count));
         let mut evicted_events = 0usize;
         let mut to_evict = Vec::new();
         for (bi, block) in self.blocks.iter().enumerate() {
@@ -536,6 +593,7 @@ impl LogIndex {
         if let Some(file) = self.files.get_mut(file_id as usize) {
             file.events.clear();
             file.min_retained_offset = 0;
+            file.initial_min_retained_offset = 0;
         }
         self.pop_leading_evicted_blocks();
         evicted_events
@@ -545,6 +603,9 @@ impl LogIndex {
         let first_id = self.block_first[bi];
         let count = self.blocks[bi].entries.len();
         let last_id = first_id.saturating_add(count as u32);
+        if count > 0 {
+            self.evicted_max_seq = self.evicted_max_seq.max(u64::from(last_id));
+        }
         // Prune correlation entries owned by this block before freeing its facets/strings.
         let mut corr_vals: Vec<String> = Vec::new();
         {
@@ -587,6 +648,7 @@ impl LogIndex {
             };
             if drop_it {
                 self.files[file_id as usize].events.pop_front();
+                self.evicted_max_seq = self.evicted_max_seq.max(u64::from(front_id) + 1);
             } else {
                 break;
             }

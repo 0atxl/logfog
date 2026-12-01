@@ -1,5 +1,9 @@
 //! Command line. With no subcommand, paths open the browser explorer.
 
+use crate::contract::{
+    self, BudgetMode, ContextOpts, DiffOpts, MarkdownOpts, PatternsOpts, QueryOpts, SummaryOpts,
+    TraceOpts, DEFAULT_SUMMARY_BUDGET,
+};
 use crate::engine::{self, Engine, LoadRequest};
 use crate::mcp;
 use crate::tui;
@@ -30,6 +34,8 @@ enum Command {
     Query(QueryArgs),
     /// Chronological events for a trace, request, or correlation id.
     Trace(TraceArgs),
+    /// ±N context lines and folded stack around one event.
+    Context(ContextArgs),
     /// Open the loopback browser explorer.
     Ui(Common),
     /// Full-screen terminal view.
@@ -64,6 +70,12 @@ struct Common {
     /// Print JSON instead of text.
     #[arg(long)]
     json: bool,
+    /// Cap output size to approximately N tokens (shared with MCP token_budget).
+    #[arg(long)]
+    budget: Option<usize>,
+    /// Return only events with monotonic seq > N (incremental polling cursor).
+    #[arg(long)]
+    after: Option<u64>,
     /// Filter expression. Also used by summary and patterns.
     #[arg(long, short = 'q', default_value = "")]
     query: String,
@@ -106,6 +118,22 @@ struct QueryArgs {
 }
 
 #[derive(Args, Debug)]
+struct ContextArgs {
+    #[command(flatten)]
+    common: Common,
+    #[arg(long)]
+    id: Option<u32>,
+    #[arg(long)]
+    file: Option<u32>,
+    #[arg(long)]
+    line: Option<u32>,
+    #[arg(long)]
+    offset: Option<u64>,
+    #[arg(long, default_value_t = 20)]
+    lines: u32,
+}
+
+#[derive(Args, Debug)]
 struct MarkdownArgs {
     #[command(flatten)]
     common: Common,
@@ -127,6 +155,9 @@ struct DiffArgs {
     right: String,
     #[arg(long)]
     json: bool,
+    /// Cap output size to approximately N tokens.
+    #[arg(long)]
+    budget: Option<usize>,
 }
 
 #[derive(Args, Debug)]
@@ -155,6 +186,7 @@ pub fn run() -> Result<()> {
         Command::Patterns(args) => cmd_patterns(args),
         Command::Query(args) => cmd_query(args),
         Command::Trace(args) => cmd_trace(args),
+        Command::Context(args) => cmd_context(args),
         Command::Ui(common) => cmd_ui(common),
         Command::Tui(common) => cmd_tui(common),
         Command::Mcp(common) => cmd_mcp(common),
@@ -192,43 +224,82 @@ fn cmd_mcp(common: Common) -> Result<()> {
     })
 }
 
+fn cmd_context(args: ContextArgs) -> Result<()> {
+    let engine = load_common(&args.common, true)?;
+    let mode = if args.common.json {
+        BudgetMode::Json
+    } else {
+        BudgetMode::Text
+    };
+    let out = contract::build_context(
+        &engine,
+        ContextOpts {
+            id: args.id,
+            file_id: args.file,
+            offset: args.offset,
+            line: args.line,
+            lines: args.lines,
+            budget: args.common.budget,
+            mode,
+        },
+    )?;
+    if args.common.json {
+        println!("{}", contract::to_pretty_json(&out.data)?);
+    } else {
+        println!("{}", out.text);
+    }
+    Ok(())
+}
+
 fn cmd_markdown(args: MarkdownArgs) -> Result<()> {
     let engine = load_common(&args.common, true)?;
-    let id = if let Some(id) = args.id {
-        id
+    let mode = if args.common.json {
+        BudgetMode::Json
     } else {
-        let file = args.file.ok_or_else(|| anyhow!("pass --id or --file"))?;
-        if let Some(offset) = args.offset {
-            engine
-                .index
-                .find_by_offset(file, offset)
-                .ok_or_else(|| anyhow!("no event at that offset"))?
-        } else if let Some(line) = args.line {
-            engine
-                .index
-                .find_by_line(file, line)
-                .ok_or_else(|| anyhow!("no event at that line"))?
-        } else {
-            return Err(anyhow!("pass --id, or --file with --line or --offset"));
-        }
+        BudgetMode::Text
     };
-    println!("{}", crate::engine::to_markdown(&engine, id, args.lines)?);
+    let out = contract::build_markdown(
+        &engine,
+        MarkdownOpts {
+            id: args.id,
+            file_id: args.file,
+            offset: args.offset,
+            line: args.line,
+            lines: args.lines,
+            budget: args.common.budget,
+            mode,
+        },
+    )?;
+    if args.common.json {
+        println!("{}", contract::to_pretty_json(&out.data)?);
+    } else {
+        println!("{}", out.text);
+    }
     Ok(())
 }
 
 fn cmd_diff(args: DiffArgs) -> Result<()> {
     let left = load_named(&args.left)?;
     let right = load_named(&args.right)?;
-    let rows = engine::diff_templates(&left, &right);
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&rows)?);
+    let mode = if args.json {
+        BudgetMode::Json
     } else {
-        for row in &rows {
-            println!(
-                "{:>6} {:>6} {:+}  {}",
-                row.left, row.right, row.delta, row.template
-            );
-        }
+        BudgetMode::Text
+    };
+    let out = contract::build_diff(
+        &left,
+        &right,
+        DiffOpts {
+            left_name: &args.left,
+            right_name: &args.right,
+            budget: args.budget,
+            mode,
+        },
+    );
+    if args.json {
+        println!("{}", contract::to_pretty_json(&out.data)?);
+    } else if !out.text.is_empty() {
+        println!("{}", out.text);
     }
     Ok(())
 }
@@ -246,13 +317,29 @@ fn load_named(name: &str) -> Result<Engine> {
 
 fn cmd_summary(common: Common) -> Result<()> {
     let engine = load_common(&common, true)?;
-    if common.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&engine.summary(&common.query)?)?
-        );
+    let mode = if common.json {
+        BudgetMode::Json
     } else {
-        println!("{}", engine.summary_text(&common.query, 500)?);
+        BudgetMode::Text
+    };
+    let budget = if common.json {
+        common.budget
+    } else {
+        Some(common.budget.unwrap_or(DEFAULT_SUMMARY_BUDGET))
+    };
+    let out = contract::build_summary(
+        &engine,
+        SummaryOpts {
+            query: &common.query,
+            after: common.after,
+            budget,
+            mode,
+        },
+    )?;
+    if common.json {
+        println!("{}", contract::to_pretty_json(&out.data)?);
+    } else {
+        println!("{}", out.text);
     }
     Ok(())
 }
@@ -266,16 +353,27 @@ fn cmd_patterns(args: PatternArgs) -> Result<()> {
     if let Some(service) = &args.service {
         q.push_str(&format!(" service:{service}"));
     }
-    let rows = engine.patterns(q.trim(), &args.sort)?;
-    if args.common.json {
-        println!("{}", serde_json::to_string_pretty(&rows)?);
+    let mode = if args.common.json {
+        BudgetMode::Json
     } else {
-        println!("count\terrors\ttemplate");
-        for row in rows.iter().take(40) {
-            let errors = row.levels.get("error").copied().unwrap_or(0)
-                + row.levels.get("fatal").copied().unwrap_or(0);
-            println!("{}\t{errors}\t{}", row.count, row.template);
-        }
+        BudgetMode::Text
+    };
+    let limit = if args.common.json { None } else { Some(40) };
+    let out = contract::build_patterns(
+        &engine,
+        PatternsOpts {
+            query: q.trim(),
+            sort: &args.sort,
+            after: args.common.after,
+            limit,
+            budget: args.common.budget,
+            mode,
+        },
+    )?;
+    if args.common.json {
+        println!("{}", contract::to_pretty_json(&out.data)?);
+    } else {
+        println!("{}", out.text);
     }
     Ok(())
 }
@@ -287,46 +385,51 @@ fn cmd_query(args: QueryArgs) -> Result<()> {
     } else {
         args.common.query.as_str()
     };
-    let page = engine.query_page(engine::PageQuery {
-        query: q,
-        from_ns: None,
-        to_ns: None,
-        offset: 0,
-        limit: 200,
-        token_budget: None,
-        dedup: false,
-        newest_first: args.common.json && !args.oldest,
-    })?;
-    if args.common.json {
-        println!("{}", serde_json::to_string_pretty(&page)?);
+    let mode = if args.common.json {
+        BudgetMode::Json
     } else {
-        println!("total={} showing={}", page.total, page.events.len());
-        for ev in &page.events {
-            let ts = ev.ts.clone().unwrap_or_else(|| "-".into());
-            println!(
-                "{ts} {:<5} {:<12} {} file={} line={} offset={}",
-                ev.level, ev.service, ev.message, ev.file_id, ev.line, ev.offset
-            );
-        }
-        if page.truncated {
-            println!("truncated, {} more", page.remaining);
-        }
+        BudgetMode::Text
+    };
+    let out = contract::build_query(
+        &engine,
+        QueryOpts {
+            query: q,
+            after: args.common.after,
+            offset: 0,
+            limit: 200,
+            dedup: false,
+            newest_first: (args.common.json || args.common.after.is_some()) && !args.oldest,
+            budget: args.common.budget,
+            mode,
+        },
+    )?;
+    if args.common.json {
+        println!("{}", contract::to_pretty_json(&out.data)?);
+    } else {
+        println!("{}", out.text);
     }
     Ok(())
 }
 
 fn cmd_trace(args: TraceArgs) -> Result<()> {
     let engine = load_common(&args.common, true)?;
-    let events = engine.trace(&args.id);
-    if args.common.json {
-        println!("{}", serde_json::to_string_pretty(&events)?);
-    } else if events.is_empty() {
-        println!("no events for {}", args.id);
+    let mode = if args.common.json {
+        BudgetMode::Json
     } else {
-        for ev in &events {
-            let ts = ev.ts.clone().unwrap_or_else(|| "-".into());
-            println!("{ts} {} {} {}", ev.service, ev.level, ev.message);
-        }
+        BudgetMode::Text
+    };
+    let out = contract::build_trace(
+        &engine,
+        TraceOpts {
+            id: &args.id,
+            budget: args.common.budget,
+            mode,
+        },
+    )?;
+    if args.common.json {
+        println!("{}", contract::to_pretty_json(&out.data)?);
+    } else {
+        println!("{}", out.text);
     }
     Ok(())
 }
@@ -489,6 +592,7 @@ fn is_command(arg: &str) -> bool {
             | "patterns"
             | "query"
             | "trace"
+            | "context"
             | "ui"
             | "tui"
             | "mcp"
@@ -508,6 +612,8 @@ fn is_flag_value(args: &[String], arg: &str) -> bool {
         "-q",
         "--db",
         "--attach",
+        "--budget",
+        "--after",
         "--sort",
         "--level",
         "--service",

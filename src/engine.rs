@@ -7,7 +7,8 @@ use crate::query::{self, FieldOp, Pred, Query};
 use crate::timeutil::format_ns;
 use crate::types::{estimate_tokens, Level, Origin, SourceKind};
 use anyhow::{anyhow, Context, Result};
-use serde::Serialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
@@ -62,6 +63,7 @@ impl Engine {
             live,
             has_ansi,
             min_retained_offset: 0,
+            initial_min_retained_offset: 0,
             events: VecDeque::new(),
         });
         self.consume(id, false);
@@ -86,6 +88,7 @@ impl Engine {
             live: true,
             has_ansi: false,
             min_retained_offset: 0,
+            initial_min_retained_offset: 0,
             events: VecDeque::new(),
         })
     }
@@ -112,6 +115,7 @@ impl Engine {
             live: true,
             has_ansi: false,
             min_retained_offset: min_retained,
+            initial_min_retained_offset: min_retained,
             events: VecDeque::new(),
         });
         self.consume(id, false);
@@ -150,6 +154,7 @@ impl Engine {
             live: false,
             has_ansi,
             min_retained_offset: 0,
+            initial_min_retained_offset: 0,
             events: VecDeque::new(),
         });
         self.consume(id, false);
@@ -202,6 +207,9 @@ impl Engine {
             let min_off = self.index.file(file_id).bytes.min_retained_offset();
             if min_off > self.index.file(file_id).min_retained_offset {
                 self.index.evict_file_before(file_id, min_off);
+                if min_off > self.index.file(file_id).indexed_upto {
+                    self.index.note_evicted_gap();
+                }
             }
         }
         self.consume(file_id, streaming)
@@ -229,11 +237,17 @@ impl Engine {
                 self.index
                     .evict_file_before(file_id, status.min_retained_offset);
             }
-            {
+            let skipped_unindexed = {
                 let f = self.index.file_mut(file_id);
                 if f.indexed_upto < status.min_retained_offset {
                     f.indexed_upto = status.min_retained_offset;
+                    true
+                } else {
+                    false
                 }
+            };
+            if skipped_unindexed {
+                self.index.note_evicted_gap();
             }
             if status.logical_len <= self.index.file(file_id).indexed_upto {
                 return self.flush_if_stale(file_id);
@@ -427,14 +441,61 @@ impl Engine {
         self.index.record(id)
     }
 
+    /// Resolve an incremental cursor (`after`) against the engine's monotonic
+    /// sequence high-watermark, session generation resets, and rolling eviction.
+    pub fn resolve_cursor(&self, after: Option<u64>) -> CursorWindow {
+        let next_cursor = self.index.high_watermark_seq();
+        let Some(after_seq) = after else {
+            return CursorWindow {
+                min_seq_exclusive: 0,
+                next_cursor,
+                cursor_reset: false,
+            };
+        };
+        if after_seq == 0 {
+            return CursorWindow {
+                min_seq_exclusive: 0,
+                next_cursor,
+                cursor_reset: false,
+            };
+        }
+        let reset = after_seq > next_cursor
+            || self.index.last_reset_seq() >= after_seq
+            || self.index.evicted_max_seq() > after_seq
+            || self.index.has_pre_evicted_source();
+        if reset {
+            CursorWindow {
+                min_seq_exclusive: 0,
+                next_cursor,
+                cursor_reset: true,
+            }
+        } else {
+            CursorWindow {
+                min_seq_exclusive: after_seq,
+                next_cursor,
+                cursor_reset: false,
+            }
+        }
+    }
+
     pub fn query(&self, q: &str) -> Result<Vec<u32>> {
         let parsed = query::parse(q, self.index.max_ts)?;
         Ok(self.search(&parsed, None, None))
     }
 
     pub fn search(&self, q: &Query, from_ns: Option<i64>, to_ns: Option<i64>) -> Vec<u32> {
+        self.search_since(q, from_ns, to_ns, 0)
+    }
+
+    pub fn search_since(
+        &self,
+        q: &Query,
+        from_ns: Option<i64>,
+        to_ns: Option<i64>,
+        min_seq_exclusive: u64,
+    ) -> Vec<u32> {
         let mut out = Vec::new();
-        for id in self.index.live_ids() {
+        for id in self.index.live_ids_after(min_seq_exclusive) {
             if self.matches(id, q, from_ns, to_ns) {
                 out.push(id);
             }
@@ -574,6 +635,7 @@ impl Engine {
         }
         Some(EventPreview {
             id,
+            seq: u64::from(id) + 1,
             file_id: rec.file_id,
             offset: rec.offset,
             len: rec.len,
@@ -622,12 +684,23 @@ impl Engine {
     }
 
     pub fn summary(&self, q: &str) -> Result<Summary> {
+        Ok(self.summary_since(q, None)?.0)
+    }
+
+    pub fn summary_since(&self, q: &str, after: Option<u64>) -> Result<(Summary, CursorWindow)> {
+        let cursor = self.resolve_cursor(after);
         let query = if q.trim().is_empty() {
             None
         } else {
             Some(query::parse(q, self.index.max_ts)?)
         };
-        Ok(self.summary_filtered(query.as_ref()))
+        let ids = if let Some(q) = query.as_ref() {
+            self.search_since(q, None, None, cursor.min_seq_exclusive)
+        } else {
+            self.index.live_ids_after(cursor.min_seq_exclusive)
+        };
+        let restricted = query.is_some() || cursor.min_seq_exclusive > 0;
+        Ok((self.summarize(&ids, restricted), cursor))
     }
 
     pub fn summary_filtered(&self, q: Option<&Query>) -> Summary {
@@ -636,10 +709,10 @@ impl Engine {
         } else {
             self.index.live_ids()
         };
-        self.summarize(&ids)
+        self.summarize(&ids, q.is_some())
     }
 
-    fn summarize(&self, ids: &[u32]) -> Summary {
+    fn summarize(&self, ids: &[u32], restricted: bool) -> Summary {
         let mut levels = [0u64; 7];
         let mut tmin = 0i64;
         let mut tmax = 0i64;
@@ -664,6 +737,11 @@ impl Engine {
                 acc.errors += 1;
             }
         }
+        let anomalies = if restricted {
+            self.anomaly_lines_for(&by_tpl)
+        } else {
+            self.anomaly_lines()
+        };
         let mut top: Vec<TemplateBrief> = by_tpl
             .into_iter()
             .filter_map(|(tid, acc)| {
@@ -690,7 +768,6 @@ impl Engine {
                 .then(a.template.cmp(&b.template))
         });
         top.truncate(10);
-        let anomalies = self.anomaly_lines();
         let sources = self
             .index
             .files()
@@ -725,16 +802,41 @@ impl Engine {
             .collect()
     }
 
+    fn anomaly_lines_for(&self, by_tpl: &HashMap<u32, Acc>) -> Vec<String> {
+        self.drain
+            .clusters
+            .iter()
+            .filter(|c| by_tpl.contains_key(&c.id))
+            .filter_map(|c| {
+                self.drain
+                    .spike_text(c.id, self.index.min_ts, self.index.max_ts)
+                    .map(|spike| format!("{} — {spike}", c.template))
+            })
+            .take(8)
+            .collect()
+    }
+
     pub fn summary_text(&self, q: &str, max_tokens: usize) -> Result<String> {
         let summary = self.summary(q)?;
         Ok(render_summary(&summary, max_tokens))
     }
 
     pub fn patterns(&self, q: &str, sort: &str) -> Result<Vec<PatternRow>> {
+        Ok(self.patterns_since(q, sort, None)?.0)
+    }
+
+    pub fn patterns_since(
+        &self,
+        q: &str,
+        sort: &str,
+        after: Option<u64>,
+    ) -> Result<(Vec<PatternRow>, CursorWindow)> {
+        let cursor = self.resolve_cursor(after);
         let ids = if q.trim().is_empty() {
-            self.index.live_ids()
+            self.index.live_ids_after(cursor.min_seq_exclusive)
         } else {
-            self.query(q)?
+            let parsed = query::parse(q, self.index.max_ts)?;
+            self.search_since(&parsed, None, None, cursor.min_seq_exclusive)
         };
         let mut acc: HashMap<u32, PatAcc> = HashMap::new();
         for id in ids {
@@ -796,7 +898,7 @@ impl Engine {
             }
             _ => rows.sort_by(|a, b| b.count.cmp(&a.count).then(a.template.cmp(&b.template))),
         }
-        Ok(rows)
+        Ok((rows, cursor))
     }
 
     pub fn context(
@@ -987,12 +1089,13 @@ impl Engine {
     }
 
     pub fn query_page(&self, req: PageQuery<'_>) -> Result<QueryPage> {
+        let cursor = self.resolve_cursor(req.after);
         let parsed = if req.query.trim().is_empty() {
             Query { preds: Vec::new() }
         } else {
             query::parse(req.query, self.index.max_ts)?
         };
-        let mut ids = self.search(&parsed, req.from_ns, req.to_ns);
+        let mut ids = self.search_since(&parsed, req.from_ns, req.to_ns, cursor.min_seq_exclusive);
         if req.newest_first {
             ids.reverse();
         }
@@ -1053,6 +1156,8 @@ impl Engine {
             truncated,
             remaining,
             estimated_tokens: tokens,
+            next_cursor: cursor.next_cursor,
+            cursor_reset: cursor.cursor_reset,
             events,
         })
     }
@@ -1378,7 +1483,14 @@ struct Acc {
     levels: [u64; 7],
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorWindow {
+    pub min_seq_exclusive: u64,
+    pub next_cursor: u64,
+    pub cursor_reset: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct TemplateDelta {
     pub template: String,
     pub left: u64,
@@ -1422,8 +1534,43 @@ pub fn diff_templates(left: &Engine, right: &Engine) -> Vec<TemplateDelta> {
     rows
 }
 
+pub fn correlation_id_for(ev: &EventPreview) -> Option<String> {
+    [
+        "trace_id",
+        "traceId",
+        "request_id",
+        "requestId",
+        "req_id",
+        "reqId",
+        "correlation_id",
+        "correlationId",
+        "span_id",
+        "spanId",
+    ]
+    .iter()
+    .find_map(|key| ev.facets.get(*key))
+    .or_else(|| {
+        ev.facets
+            .iter()
+            .find(|(k, _)| crate::types::is_correlation_key(k))
+            .map(|(_, v)| v)
+    })
+    .cloned()
+}
+
 pub fn to_markdown(engine: &Engine, id: u32, lines: u32) -> Result<String> {
     let ctx = engine.context(Some(id), None, None, None, lines)?;
+    let trace = correlation_id_for(&ctx.event).map(|cid| {
+        let events = engine.trace(&cid);
+        (cid, events)
+    });
+    Ok(format_markdown_parts(&ctx, trace.as_ref()))
+}
+
+pub fn format_markdown_parts(
+    ctx: &ContextView,
+    trace: Option<&(String, Vec<EventPreview>)>,
+) -> String {
     let ev = &ctx.event;
     let mut out = String::new();
     out.push_str(&format!(
@@ -1460,28 +1607,9 @@ pub fn to_markdown(engine: &Engine, id: u32, lines: u32) -> Result<String> {
         out.push('\n');
     }
     out.push_str("```\n");
-    if let Some(cid) = [
-        "trace_id",
-        "traceId",
-        "request_id",
-        "requestId",
-        "req_id",
-        "reqId",
-        "correlation_id",
-        "correlationId",
-        "span_id",
-        "spanId",
-    ]
-    .iter()
-    .find_map(|key| ev.facets.get(*key))
-    .or_else(|| {
-        ev.facets
-            .iter()
-            .find(|(k, _)| crate::types::is_correlation_key(k))
-            .map(|(_, v)| v)
-    }) {
+    if let Some((cid, events)) = trace {
         out.push_str(&format!("\n### trace {cid}\n\n"));
-        for event in engine.trace(cid) {
+        for event in events {
             out.push_str(&format!(
                 "- file {} line {} {} {} {}\n",
                 event.file_id,
@@ -1492,7 +1620,7 @@ pub fn to_markdown(engine: &Engine, id: u32, lines: u32) -> Result<String> {
             ));
         }
     }
-    Ok(out)
+    out
 }
 
 #[derive(Default)]
@@ -1505,9 +1633,10 @@ struct PatAcc {
     bucket_n: Vec<u32>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct EventPreview {
     pub id: u32,
+    pub seq: u64,
     pub file_id: u32,
     pub offset: u64,
     pub len: u32,
@@ -1543,7 +1672,7 @@ pub struct Summary {
     pub sources: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct TemplateBrief {
     pub id: u32,
     pub template: String,
@@ -1551,7 +1680,7 @@ pub struct TemplateBrief {
     pub error_count: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct PatternRow {
     pub id: u32,
     pub template: String,
@@ -1584,6 +1713,7 @@ pub struct PageQuery<'a> {
     pub query: &'a str,
     pub from_ns: Option<i64>,
     pub to_ns: Option<i64>,
+    pub after: Option<u64>,
     pub offset: usize,
     pub limit: usize,
     pub token_budget: Option<usize>,
@@ -1600,6 +1730,8 @@ pub struct QueryPage {
     pub truncated: bool,
     pub remaining: usize,
     pub estimated_tokens: usize,
+    pub next_cursor: u64,
+    pub cursor_reset: bool,
     pub events: Vec<EventPreview>,
 }
 

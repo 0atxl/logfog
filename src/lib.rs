@@ -5,6 +5,7 @@
 //! and the agent CLI/MCP server read that same index.
 
 pub mod cli;
+pub mod contract;
 pub mod drain;
 pub mod engine;
 pub mod follow;
