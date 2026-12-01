@@ -306,6 +306,7 @@ fn cursor_reset_triggers_on_generation_restart_and_eviction() {
             newest_first: false,
             budget: None,
             mode: BudgetMode::Json,
+            redact: true,
         },
     )
     .unwrap();
@@ -336,6 +337,7 @@ fn cursor_reset_triggers_on_generation_restart_and_eviction() {
             newest_first: false,
             budget: None,
             mode: BudgetMode::Json,
+            redact: true,
         },
     )
     .unwrap();
@@ -355,6 +357,7 @@ fn cursor_reset_triggers_on_generation_restart_and_eviction() {
             newest_first: false,
             budget: None,
             mode: BudgetMode::Json,
+            redact: true,
         },
     )
     .unwrap();
@@ -382,6 +385,7 @@ fn cursor_reset_triggers_on_generation_restart_and_eviction() {
             newest_first: true,
             budget: None,
             mode: BudgetMode::Json,
+            redact: true,
         },
     )
     .unwrap();

@@ -76,6 +76,9 @@ struct Common {
     /// Return only events with monotonic seq > N (incremental polling cursor).
     #[arg(long)]
     after: Option<u64>,
+    /// Disable default secret redaction (also controlled by LOGFOG_REDACT=0).
+    #[arg(long)]
+    no_redact: bool,
     /// Filter expression. Also used by summary and patterns.
     #[arg(long, short = 'q', default_value = "")]
     query: String,
@@ -158,6 +161,9 @@ struct DiffArgs {
     /// Cap output size to approximately N tokens.
     #[arg(long)]
     budget: Option<usize>,
+    /// Disable default secret redaction (also controlled by LOGFOG_REDACT=0).
+    #[arg(long)]
+    no_redact: bool,
 }
 
 #[derive(Args, Debug)]
@@ -197,6 +203,7 @@ pub fn run() -> Result<()> {
 }
 
 fn cmd_mcp(common: Common) -> Result<()> {
+    let redact = crate::redact::redaction_enabled(common.no_redact);
     let (engine, attached) = load_common_with_attach(&common, false, true)?;
     let engine = std::sync::Arc::new(std::sync::RwLock::new(engine));
     let rt = tokio::runtime::Runtime::new()?;
@@ -216,7 +223,7 @@ fn cmd_mcp(common: Common) -> Result<()> {
                 }
             })
         });
-        let res = mcp::serve_async(engine).await;
+        let res = mcp::serve_async_with_redact(engine, redact).await;
         if let Some(handle) = poller {
             handle.abort();
         }
@@ -226,6 +233,7 @@ fn cmd_mcp(common: Common) -> Result<()> {
 
 fn cmd_context(args: ContextArgs) -> Result<()> {
     let engine = load_common(&args.common, true)?;
+    let redact = crate::redact::redaction_enabled(args.common.no_redact);
     let mode = if args.common.json {
         BudgetMode::Json
     } else {
@@ -241,6 +249,7 @@ fn cmd_context(args: ContextArgs) -> Result<()> {
             lines: args.lines,
             budget: args.common.budget,
             mode,
+            redact,
         },
     )?;
     if args.common.json {
@@ -253,6 +262,7 @@ fn cmd_context(args: ContextArgs) -> Result<()> {
 
 fn cmd_markdown(args: MarkdownArgs) -> Result<()> {
     let engine = load_common(&args.common, true)?;
+    let redact = crate::redact::redaction_enabled(args.common.no_redact);
     let mode = if args.common.json {
         BudgetMode::Json
     } else {
@@ -268,6 +278,7 @@ fn cmd_markdown(args: MarkdownArgs) -> Result<()> {
             lines: args.lines,
             budget: args.common.budget,
             mode,
+            redact,
         },
     )?;
     if args.common.json {
@@ -281,6 +292,7 @@ fn cmd_markdown(args: MarkdownArgs) -> Result<()> {
 fn cmd_diff(args: DiffArgs) -> Result<()> {
     let left = load_named(&args.left)?;
     let right = load_named(&args.right)?;
+    let redact = crate::redact::redaction_enabled(args.no_redact);
     let mode = if args.json {
         BudgetMode::Json
     } else {
@@ -294,6 +306,7 @@ fn cmd_diff(args: DiffArgs) -> Result<()> {
             right_name: &args.right,
             budget: args.budget,
             mode,
+            redact,
         },
     );
     if args.json {
@@ -317,6 +330,7 @@ fn load_named(name: &str) -> Result<Engine> {
 
 fn cmd_summary(common: Common) -> Result<()> {
     let engine = load_common(&common, true)?;
+    let redact = crate::redact::redaction_enabled(common.no_redact);
     let mode = if common.json {
         BudgetMode::Json
     } else {
@@ -334,6 +348,7 @@ fn cmd_summary(common: Common) -> Result<()> {
             after: common.after,
             budget,
             mode,
+            redact,
         },
     )?;
     if common.json {
@@ -346,6 +361,7 @@ fn cmd_summary(common: Common) -> Result<()> {
 
 fn cmd_patterns(args: PatternArgs) -> Result<()> {
     let engine = load_common(&args.common, true)?;
+    let redact = crate::redact::redaction_enabled(args.common.no_redact);
     let mut q = args.common.query.clone();
     if let Some(level) = &args.level {
         q.push_str(&format!(" level:{level}"));
@@ -368,6 +384,7 @@ fn cmd_patterns(args: PatternArgs) -> Result<()> {
             limit,
             budget: args.common.budget,
             mode,
+            redact,
         },
     )?;
     if args.common.json {
@@ -380,6 +397,7 @@ fn cmd_patterns(args: PatternArgs) -> Result<()> {
 
 fn cmd_query(args: QueryArgs) -> Result<()> {
     let engine = load_common(&args.common, true)?;
+    let redact = crate::redact::redaction_enabled(args.common.no_redact);
     let q = if args.common.query.is_empty() {
         args.expression.as_str()
     } else {
@@ -401,6 +419,7 @@ fn cmd_query(args: QueryArgs) -> Result<()> {
             newest_first: (args.common.json || args.common.after.is_some()) && !args.oldest,
             budget: args.common.budget,
             mode,
+            redact,
         },
     )?;
     if args.common.json {
@@ -413,6 +432,7 @@ fn cmd_query(args: QueryArgs) -> Result<()> {
 
 fn cmd_trace(args: TraceArgs) -> Result<()> {
     let engine = load_common(&args.common, true)?;
+    let redact = crate::redact::redaction_enabled(args.common.no_redact);
     let mode = if args.common.json {
         BudgetMode::Json
     } else {
@@ -424,6 +444,7 @@ fn cmd_trace(args: TraceArgs) -> Result<()> {
             id: &args.id,
             budget: args.common.budget,
             mode,
+            redact,
         },
     )?;
     if args.common.json {
@@ -493,6 +514,7 @@ fn cmd_ui(common: Common) -> Result<()> {
             Vec::new()
         },
         remote_lines: common.remote_lines,
+        redact_markdown: crate::redact::redaction_enabled(common.no_redact),
     };
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(web::serve(engine, opts))

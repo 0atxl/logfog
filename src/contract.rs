@@ -9,6 +9,7 @@
 use crate::engine::{
     self, ContextView, Engine, EventPreview, PageQuery, PatternRow, TemplateBrief, TemplateDelta,
 };
+use crate::redact;
 use crate::timeutil::format_ns;
 use crate::types::{clip_str, estimate_tokens};
 use anyhow::Result;
@@ -63,6 +64,14 @@ impl RedactionSummary {
         for (k, &v) in &other.by_kind {
             *self.by_kind.entry(k.clone()).or_insert(0) += v;
         }
+    }
+
+    fn sum_prefix(items: &[Self], count: usize) -> Self {
+        let mut out = Self::default();
+        for item in items.iter().take(count) {
+            out.merge(item);
+        }
+        out
     }
 }
 
@@ -181,8 +190,9 @@ pub struct DiffResponse {
 /// Generate a JSON Schema 2020-12 root object for MCP `outputSchema`.
 ///
 /// Rewrites nullable `"type": ["<t>", "null"]` arrays emitted by `schemars` into
-/// portable `"anyOf": [{"type": "<t>", ...}, {"type": "null"}]` branches so
-/// single-type schema dialects (and `inspector --strict`) report zero warnings.
+/// portable `"anyOf": [{"type": "<t>", ...}, {"type": "null"}]` branches and
+/// strips Rust-specific integer `format` hints so single-type schema dialects
+/// (and `inspector --strict` / Ajv) validate with zero warnings.
 pub fn output_schema<T: JsonSchema>() -> Arc<JsonObject> {
     let schema = schemars::schema_for!(T);
     let mut val = serde_json::to_value(&schema).expect("serialize JSON schema");
@@ -300,13 +310,43 @@ pub struct SummaryOpts<'a> {
     pub after: Option<u64>,
     pub budget: Option<usize>,
     pub mode: BudgetMode,
+    pub redact: bool,
 }
 
 pub fn build_summary(
     engine: &Engine,
     opts: SummaryOpts<'_>,
 ) -> Result<ContractOutput<SummaryResponse>> {
-    let (summary, cursor) = engine.summary_since(opts.query, opts.after)?;
+    let (mut summary, cursor) = engine.summary_since(opts.query, opts.after)?;
+    let mut tpl_red: Vec<RedactionSummary> = Vec::with_capacity(summary.top_error_templates.len());
+    let mut anom_red: Vec<RedactionSummary> = Vec::with_capacity(summary.anomalies.len());
+    let mut src_red: Vec<RedactionSummary> = Vec::with_capacity(summary.sources.len());
+
+    if opts.redact {
+        for brief in &mut summary.top_error_templates {
+            tpl_red.push(redact::redact_template_brief(brief));
+        }
+        for anom in &mut summary.anomalies {
+            let mut s = RedactionSummary::default();
+            redact::redact_string_in_place(anom, &mut s);
+            anom_red.push(s);
+        }
+        for src in &mut summary.sources {
+            let mut s = RedactionSummary::default();
+            redact::redact_string_in_place(src, &mut s);
+            src_red.push(s);
+        }
+    }
+
+    let recompute_red =
+        |tpls: &[RedactionSummary], anoms: &[RedactionSummary], srcs: &[RedactionSummary]| {
+            let mut out = RedactionSummary::default();
+            for r in tpls.iter().chain(anoms.iter()).chain(srcs.iter()) {
+                out.merge(r);
+            }
+            out
+        };
+
     let mut resp = SummaryResponse {
         schema_version: SCHEMA_VERSION,
         total: summary.total,
@@ -325,7 +365,7 @@ pub fn build_summary(
         estimated_tokens: 0,
         next_cursor: cursor.next_cursor,
         cursor_reset: cursor.cursor_reset,
-        redactions: RedactionSummary::default(),
+        redactions: recompute_red(&tpl_red, &anom_red, &src_red),
     };
 
     if let Some(budget) = opts.budget {
@@ -337,14 +377,25 @@ pub fn build_summary(
             if cur <= budget {
                 break;
             }
-            let dropped = resp.anomalies.pop().is_some()
-                || resp.top_error_templates.pop().is_some()
-                || (opts.mode == BudgetMode::Json
-                    && resp.sources.len() > 1
-                    && resp.sources.pop().is_some());
+            let dropped = if resp.anomalies.pop().is_some() {
+                anom_red.pop();
+                true
+            } else if resp.top_error_templates.pop().is_some() {
+                tpl_red.pop();
+                true
+            } else if opts.mode == BudgetMode::Json
+                && resp.sources.len() > 1
+                && resp.sources.pop().is_some()
+            {
+                src_red.pop();
+                true
+            } else {
+                false
+            };
             if dropped {
                 resp.truncated = true;
                 resp.remaining += 1;
+                resp.redactions = recompute_red(&tpl_red, &anom_red, &src_red);
             } else {
                 break;
             }
@@ -446,6 +497,7 @@ pub struct PatternsOpts<'a> {
     pub limit: Option<usize>,
     pub budget: Option<usize>,
     pub mode: BudgetMode,
+    pub redact: bool,
 }
 
 pub fn build_patterns(
@@ -456,6 +508,11 @@ pub fn build_patterns(
     let total = all_rows.len();
     let cap = opts.limit.unwrap_or(total).min(total);
     let mut rows: Vec<PatternRow> = all_rows.into_iter().take(cap).collect();
+    let item_reds: Vec<RedactionSummary> = if opts.redact {
+        rows.iter_mut().map(redact::redact_pattern_row).collect()
+    } else {
+        Vec::new()
+    };
     let mut truncated = rows.len() < total;
     let mut remaining = total.saturating_sub(rows.len());
 
@@ -469,7 +526,7 @@ pub fn build_patterns(
                 estimated_tokens: budget,
                 next_cursor: cursor.next_cursor,
                 cursor_reset: cursor.cursor_reset,
-                redactions: RedactionSummary::default(),
+                redactions: RedactionSummary::sum_prefix(&item_reds, k),
                 patterns: rows[..k].to_vec(),
             };
             match opts.mode {
@@ -484,6 +541,7 @@ pub fn build_patterns(
         }
     }
 
+    let kept = rows.len();
     let mut resp = PatternsResponse {
         schema_version: SCHEMA_VERSION,
         total,
@@ -492,7 +550,7 @@ pub fn build_patterns(
         estimated_tokens: 0,
         next_cursor: cursor.next_cursor,
         cursor_reset: cursor.cursor_reset,
-        redactions: RedactionSummary::default(),
+        redactions: RedactionSummary::sum_prefix(&item_reds, kept),
         patterns: rows,
     };
 
@@ -564,6 +622,7 @@ pub struct QueryOpts<'a> {
     pub newest_first: bool,
     pub budget: Option<usize>,
     pub mode: BudgetMode,
+    pub redact: bool,
 }
 
 pub fn build_query(engine: &Engine, opts: QueryOpts<'_>) -> Result<ContractOutput<QueryResponse>> {
@@ -580,6 +639,14 @@ pub fn build_query(engine: &Engine, opts: QueryOpts<'_>) -> Result<ContractOutpu
     })?;
 
     let mut events = page.events;
+    let item_reds: Vec<RedactionSummary> = if opts.redact {
+        events
+            .iter_mut()
+            .map(redact::redact_event_preview)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let orig_len = events.len();
     let base_truncated = page.truncated;
     let base_remaining = page.remaining;
@@ -599,7 +666,7 @@ pub fn build_query(engine: &Engine, opts: QueryOpts<'_>) -> Result<ContractOutpu
                 estimated_tokens: budget,
                 next_cursor: page.next_cursor,
                 cursor_reset: page.cursor_reset,
-                redactions: RedactionSummary::default(),
+                redactions: RedactionSummary::sum_prefix(&item_reds, k),
                 events: events[..k].to_vec(),
             };
             match opts.mode {
@@ -615,6 +682,7 @@ pub fn build_query(engine: &Engine, opts: QueryOpts<'_>) -> Result<ContractOutpu
         }
     }
 
+    let kept = events.len();
     let mut resp = QueryResponse {
         schema_version: SCHEMA_VERSION,
         total: page.total,
@@ -625,7 +693,7 @@ pub fn build_query(engine: &Engine, opts: QueryOpts<'_>) -> Result<ContractOutpu
         estimated_tokens: 0,
         next_cursor: page.next_cursor,
         cursor_reset: page.cursor_reset,
-        redactions: RedactionSummary::default(),
+        redactions: RedactionSummary::sum_prefix(&item_reds, kept),
         events,
     };
 
@@ -647,7 +715,6 @@ pub fn build_query(engine: &Engine, opts: QueryOpts<'_>) -> Result<ContractOutpu
         }
         BudgetMode::Text | BudgetMode::Mcp => {
             resp.estimated_tokens = estimate_tokens(&text);
-            // Re-render header once with the computed token count if it still fits budget.
             let updated = render_query_text(&resp);
             if opts.budget.is_none_or(|b| estimate_tokens(&updated) <= b) {
                 text = updated;
@@ -692,10 +759,19 @@ pub struct TraceOpts<'a> {
     pub id: &'a str,
     pub budget: Option<usize>,
     pub mode: BudgetMode,
+    pub redact: bool,
 }
 
 pub fn build_trace(engine: &Engine, opts: TraceOpts<'_>) -> Result<ContractOutput<TraceResponse>> {
     let mut events = engine.trace(opts.id);
+    let item_reds: Vec<RedactionSummary> = if opts.redact {
+        events
+            .iter_mut()
+            .map(redact::redact_event_preview)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let total = events.len();
     let mut truncated = false;
     let mut remaining = 0usize;
@@ -709,7 +785,7 @@ pub fn build_trace(engine: &Engine, opts: TraceOpts<'_>) -> Result<ContractOutpu
                 truncated: k < total,
                 remaining: total.saturating_sub(k),
                 estimated_tokens: budget,
-                redactions: RedactionSummary::default(),
+                redactions: RedactionSummary::sum_prefix(&item_reds, k),
                 events: events[..k].to_vec(),
             };
             match opts.mode {
@@ -724,6 +800,7 @@ pub fn build_trace(engine: &Engine, opts: TraceOpts<'_>) -> Result<ContractOutpu
         }
     }
 
+    let kept = events.len();
     let mut resp = TraceResponse {
         schema_version: SCHEMA_VERSION,
         id: opts.id.to_string(),
@@ -731,7 +808,7 @@ pub fn build_trace(engine: &Engine, opts: TraceOpts<'_>) -> Result<ContractOutpu
         truncated,
         remaining,
         estimated_tokens: 0,
-        redactions: RedactionSummary::default(),
+        redactions: RedactionSummary::sum_prefix(&item_reds, kept),
         events,
     };
 
@@ -783,13 +860,57 @@ pub struct ContextOpts {
     pub lines: u32,
     pub budget: Option<usize>,
     pub mode: BudgetMode,
+    pub redact: bool,
 }
 
 pub fn build_context(
     engine: &Engine,
     opts: ContextOpts,
 ) -> Result<ContractOutput<ContextResponse>> {
-    let ctx = engine.context(opts.id, opts.file_id, opts.offset, opts.line, opts.lines)?;
+    let mut ctx = engine.context(opts.id, opts.file_id, opts.offset, opts.line, opts.lines)?;
+
+    let mut base_red = RedactionSummary::default();
+    let mut before_reds: Vec<RedactionSummary> = Vec::with_capacity(ctx.before.len());
+    let mut after_reds: Vec<RedactionSummary> = Vec::with_capacity(ctx.after.len());
+    let mut stack_lines: Vec<String> = if ctx.stack.is_empty() {
+        Vec::new()
+    } else {
+        ctx.stack.lines().map(ToOwned::to_owned).collect()
+    };
+    let mut stack_reds: Vec<RedactionSummary> = Vec::with_capacity(stack_lines.len());
+
+    if opts.redact {
+        base_red.merge(&redact::redact_event_preview(&mut ctx.event));
+        redact::redact_string_in_place(&mut ctx.event_text, &mut base_red);
+        for line in &mut ctx.before {
+            let mut r = RedactionSummary::default();
+            redact::redact_string_in_place(line, &mut r);
+            before_reds.push(r);
+        }
+        for line in &mut ctx.after {
+            let mut r = RedactionSummary::default();
+            redact::redact_string_in_place(line, &mut r);
+            after_reds.push(r);
+        }
+        for line in &mut stack_lines {
+            let mut r = RedactionSummary::default();
+            redact::redact_string_in_place(line, &mut r);
+            stack_reds.push(r);
+        }
+        ctx.stack = stack_lines.join("\n");
+    }
+
+    let recompute_red = |base: &RedactionSummary,
+                         b: &[RedactionSummary],
+                         a: &[RedactionSummary],
+                         st: &[RedactionSummary]| {
+        let mut out = base.clone();
+        for r in b.iter().chain(a.iter()).chain(st.iter()) {
+            out.merge(r);
+        }
+        out
+    };
+
     let mut resp = ContextResponse {
         schema_version: SCHEMA_VERSION,
         event: ctx.event,
@@ -800,15 +921,10 @@ pub fn build_context(
         truncated: false,
         remaining: 0,
         estimated_tokens: 0,
-        redactions: RedactionSummary::default(),
+        redactions: recompute_red(&base_red, &before_reds, &after_reds, &stack_reds),
     };
 
     if let Some(budget) = opts.budget {
-        let mut stack_lines: Vec<String> = if resp.stack.is_empty() {
-            Vec::new()
-        } else {
-            resp.stack.lines().map(ToOwned::to_owned).collect()
-        };
         let mut pop_after_next = true;
         loop {
             let cur = match opts.mode {
@@ -820,17 +936,29 @@ pub fn build_context(
             }
             let removed = if pop_after_next && !resp.after.is_empty() {
                 resp.after.pop();
+                if !after_reds.is_empty() {
+                    after_reds.pop();
+                }
                 pop_after_next = false;
                 true
             } else if !resp.before.is_empty() {
                 resp.before.remove(0);
+                if !before_reds.is_empty() {
+                    before_reds.remove(0);
+                }
                 pop_after_next = true;
                 true
             } else if !resp.after.is_empty() {
                 resp.after.pop();
+                if !after_reds.is_empty() {
+                    after_reds.pop();
+                }
                 true
             } else if !stack_lines.is_empty() {
                 stack_lines.pop();
+                if !stack_reds.is_empty() {
+                    stack_reds.pop();
+                }
                 resp.stack = stack_lines.join("\n");
                 true
             } else {
@@ -839,6 +967,7 @@ pub fn build_context(
             if removed {
                 resp.truncated = true;
                 resp.remaining += 1;
+                resp.redactions = recompute_red(&base_red, &before_reds, &after_reds, &stack_reds);
             } else {
                 break;
             }
@@ -908,6 +1037,7 @@ pub struct MarkdownOpts {
     pub lines: u32,
     pub budget: Option<usize>,
     pub mode: BudgetMode,
+    pub redact: bool,
 }
 
 pub fn build_markdown(
@@ -921,6 +1051,56 @@ pub fn build_markdown(
             let events = engine.trace(&cid);
             (cid, events)
         });
+
+    let mut base_red = RedactionSummary::default();
+    let mut before_reds: Vec<RedactionSummary> = Vec::with_capacity(ctx.before.len());
+    let mut after_reds: Vec<RedactionSummary> = Vec::with_capacity(ctx.after.len());
+    let mut stack_lines: Vec<String> = if ctx.stack.is_empty() {
+        Vec::new()
+    } else {
+        ctx.stack.lines().map(ToOwned::to_owned).collect()
+    };
+    let mut stack_reds: Vec<RedactionSummary> = Vec::with_capacity(stack_lines.len());
+    let mut trace_reds: Vec<RedactionSummary> = Vec::new();
+
+    if opts.redact {
+        base_red.merge(&redact::redact_event_preview(&mut ctx.event));
+        redact::redact_string_in_place(&mut ctx.event_text, &mut base_red);
+        for line in &mut ctx.before {
+            let mut r = RedactionSummary::default();
+            redact::redact_string_in_place(line, &mut r);
+            before_reds.push(r);
+        }
+        for line in &mut ctx.after {
+            let mut r = RedactionSummary::default();
+            redact::redact_string_in_place(line, &mut r);
+            after_reds.push(r);
+        }
+        for line in &mut stack_lines {
+            let mut r = RedactionSummary::default();
+            redact::redact_string_in_place(line, &mut r);
+            stack_reds.push(r);
+        }
+        ctx.stack = stack_lines.join("\n");
+        if let Some((cid, events)) = trace.as_mut() {
+            redact::redact_string_in_place(cid, &mut base_red);
+            for ev in events.iter_mut() {
+                trace_reds.push(redact::redact_event_preview(ev));
+            }
+        }
+    }
+
+    let recompute_red = |base: &RedactionSummary,
+                         b: &[RedactionSummary],
+                         a: &[RedactionSummary],
+                         st: &[RedactionSummary],
+                         tr: &[RedactionSummary]| {
+        let mut out = base.clone();
+        for r in b.iter().chain(a.iter()).chain(st.iter()).chain(tr.iter()) {
+            out.merge(r);
+        }
+        out
+    };
 
     let mut truncated = false;
     let mut remaining = 0usize;
@@ -936,8 +1116,12 @@ pub fn build_markdown(
         md
     };
 
-    let make_resp =
-        |ctx: &ContextView, md: String, truncated: bool, remaining: usize| MarkdownResponse {
+    let make_resp = |ctx: &ContextView,
+                     md: String,
+                     truncated: bool,
+                     remaining: usize,
+                     redactions: RedactionSummary| {
+        MarkdownResponse {
             schema_version: SCHEMA_VERSION,
             id: ctx.event.id,
             seq: ctx.event.seq,
@@ -947,22 +1131,25 @@ pub fn build_markdown(
             truncated,
             remaining,
             estimated_tokens: 0,
-            redactions: RedactionSummary::default(),
+            redactions,
             markdown: md,
-        };
+        }
+    };
 
     if let Some(budget) = opts.budget {
-        let mut stack_lines: Vec<String> = if ctx.stack.is_empty() {
-            Vec::new()
-        } else {
-            ctx.stack.lines().map(ToOwned::to_owned).collect()
-        };
         let mut pop_after_next = true;
         loop {
             let md = render_md(&ctx, trace.as_ref(), truncated, remaining);
+            let cur_red = recompute_red(
+                &base_red,
+                &before_reds,
+                &after_reds,
+                &stack_reds,
+                &trace_reds,
+            );
             let cur = match opts.mode {
                 BudgetMode::Json => {
-                    let cand = make_resp(&ctx, md, truncated, remaining);
+                    let cand = make_resp(&ctx, md, truncated, remaining, cur_red);
                     pretty_json_tokens(&cand)
                 }
                 BudgetMode::Text | BudgetMode::Mcp => estimate_tokens(&md),
@@ -974,23 +1161,38 @@ pub fn build_markdown(
                 .as_mut()
                 .is_some_and(|(_, events)| events.pop().is_some())
             {
+                if !trace_reds.is_empty() {
+                    trace_reds.pop();
+                }
                 if trace.as_ref().is_some_and(|(_, events)| events.is_empty()) {
                     trace = None;
                 }
                 true
             } else if pop_after_next && !ctx.after.is_empty() {
                 ctx.after.pop();
+                if !after_reds.is_empty() {
+                    after_reds.pop();
+                }
                 pop_after_next = false;
                 true
             } else if !ctx.before.is_empty() {
                 ctx.before.remove(0);
+                if !before_reds.is_empty() {
+                    before_reds.remove(0);
+                }
                 pop_after_next = true;
                 true
             } else if !ctx.after.is_empty() {
                 ctx.after.pop();
+                if !after_reds.is_empty() {
+                    after_reds.pop();
+                }
                 true
             } else if !stack_lines.is_empty() {
                 stack_lines.pop();
+                if !stack_reds.is_empty() {
+                    stack_reds.pop();
+                }
                 ctx.stack = stack_lines.join("\n");
                 true
             } else {
@@ -1006,6 +1208,18 @@ pub fn build_markdown(
     }
 
     let mut markdown = render_md(&ctx, trace.as_ref(), truncated, remaining);
+    let mut final_red = recompute_red(
+        &base_red,
+        &before_reds,
+        &after_reds,
+        &stack_reds,
+        &trace_reds,
+    );
+    if opts.redact {
+        // Final belt-and-suspenders sweep across assembled markdown (idempotent on `<redacted:...>`).
+        redact::redact_string_in_place(&mut markdown, &mut final_red);
+    }
+
     if let Some(budget) = opts.budget {
         match opts.mode {
             BudgetMode::Text | BudgetMode::Mcp => {
@@ -1016,9 +1230,21 @@ pub fn build_markdown(
                 }
             }
             BudgetMode::Json => {
-                let empty_resp = make_resp(&ctx, String::new(), true, remaining.max(1));
+                let empty_resp = make_resp(
+                    &ctx,
+                    String::new(),
+                    true,
+                    remaining.max(1),
+                    final_red.clone(),
+                );
                 let overhead = pretty_json_tokens(&empty_resp);
-                let cur_resp = make_resp(&ctx, markdown.clone(), truncated, remaining);
+                let cur_resp = make_resp(
+                    &ctx,
+                    markdown.clone(),
+                    truncated,
+                    remaining,
+                    final_red.clone(),
+                );
                 if pretty_json_tokens(&cur_resp) > budget {
                     truncated = true;
                     remaining = remaining.max(1);
@@ -1029,7 +1255,7 @@ pub fn build_markdown(
         }
     }
 
-    let mut resp = make_resp(&ctx, markdown.clone(), truncated, remaining);
+    let mut resp = make_resp(&ctx, markdown.clone(), truncated, remaining, final_red);
     resp.estimated_tokens = match opts.mode {
         BudgetMode::Json => {
             let est = pretty_json_tokens(&resp);
@@ -1054,6 +1280,7 @@ pub struct DiffOpts<'a> {
     pub right_name: &'a str,
     pub budget: Option<usize>,
     pub mode: BudgetMode,
+    pub redact: bool,
 }
 
 pub fn build_diff(
@@ -1062,6 +1289,14 @@ pub fn build_diff(
     opts: DiffOpts<'_>,
 ) -> ContractOutput<DiffResponse> {
     let mut diffs = engine::diff_templates(left, right);
+    let item_reds: Vec<RedactionSummary> = if opts.redact {
+        diffs
+            .iter_mut()
+            .map(redact::redact_template_delta)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let total = diffs.len();
     let mut truncated = false;
     let mut remaining = 0usize;
@@ -1076,7 +1311,7 @@ pub fn build_diff(
                 truncated: k < total,
                 remaining: total.saturating_sub(k),
                 estimated_tokens: budget,
-                redactions: RedactionSummary::default(),
+                redactions: RedactionSummary::sum_prefix(&item_reds, k),
                 diffs: diffs[..k].to_vec(),
             };
             match opts.mode {
@@ -1091,6 +1326,7 @@ pub fn build_diff(
         }
     }
 
+    let kept = diffs.len();
     let mut resp = DiffResponse {
         schema_version: SCHEMA_VERSION,
         left: opts.left_name.to_string(),
@@ -1099,7 +1335,7 @@ pub fn build_diff(
         truncated,
         remaining,
         estimated_tokens: 0,
-        redactions: RedactionSummary::default(),
+        redactions: RedactionSummary::sum_prefix(&item_reds, kept),
         diffs,
     };
 

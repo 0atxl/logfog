@@ -32,6 +32,7 @@ fn app() -> (tempfile::TempDir, axum::Router) {
         tx,
         token: "test-token".into(),
         port: 7474,
+        redact_markdown: true,
     };
     (dir, router(state))
 }

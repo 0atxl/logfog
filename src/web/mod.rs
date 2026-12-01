@@ -1,5 +1,6 @@
 //! Loopback browser explorer. Binds to 127.0.0.1 only.
 
+use crate::contract::{self, BudgetMode, MarkdownOpts};
 use crate::engine::{Engine, PageQuery};
 use crate::follow;
 use crate::session::SessionStore;
@@ -33,6 +34,7 @@ pub struct AppState {
     pub tx: broadcast::Sender<String>,
     pub token: String,
     pub port: u16,
+    pub redact_markdown: bool,
 }
 
 pub struct ServeOpts {
@@ -45,6 +47,7 @@ pub struct ServeOpts {
     pub docker: Vec<String>,
     pub journald: Vec<String>,
     pub remote_lines: usize,
+    pub redact_markdown: bool,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -151,6 +154,7 @@ pub async fn serve(engine: Engine, opts: ServeOpts) -> Result<()> {
         tx,
         token: token.clone(),
         port: addr.port(),
+        redact_markdown: opts.redact_markdown,
     };
     let app = router(state);
     eprintln!("LogFog explorer at http://{addr}/?token={token}");
@@ -216,10 +220,22 @@ async fn markdown(State(st): State<AppState>, Query(args): Query<QArgs>) -> Resp
         None => return bad(anyhow::anyhow!("id is required")),
     };
     let eng = st.engine.read().unwrap_or_else(|err| err.into_inner());
-    match crate::engine::to_markdown(&eng, id, args.n.unwrap_or(20)) {
-        Ok(text) => (
+    match contract::build_markdown(
+        &eng,
+        MarkdownOpts {
+            id: Some(id),
+            file_id: None,
+            offset: None,
+            line: None,
+            lines: args.n.unwrap_or(20),
+            budget: None,
+            mode: BudgetMode::Text,
+            redact: st.redact_markdown,
+        },
+    ) {
+        Ok(out) => (
             [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
-            text,
+            out.text,
         )
             .into_response(),
         Err(err) => bad(err),

@@ -13,6 +13,7 @@ pub mod index;
 pub mod mcp;
 pub mod parser;
 pub mod query;
+pub mod redact;
 pub mod run;
 pub mod session;
 pub mod sources;

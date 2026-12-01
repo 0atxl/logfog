@@ -27,11 +27,16 @@ use tokio::io::{AsyncRead, AsyncWrite};
 #[derive(Clone)]
 pub struct LogFogMcp {
     engine: Arc<RwLock<Engine>>,
+    redact: bool,
 }
 
 impl LogFogMcp {
     pub fn new(engine: Arc<RwLock<Engine>>) -> Self {
-        Self { engine }
+        Self::with_redact(engine, crate::redact::redaction_enabled(false))
+    }
+
+    pub fn with_redact(engine: Arc<RwLock<Engine>>, redact: bool) -> Self {
+        Self { engine, redact }
     }
 }
 
@@ -80,11 +85,12 @@ impl ServerHandler for LogFogMcp {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let engine = self.engine.clone();
+        let redact = self.redact;
         let name = request.name.into_owned();
         let args = Value::Object(request.arguments.unwrap_or_default());
         let outcome = tokio::task::spawn_blocking(move || {
             let guard = engine.read().unwrap_or_else(|err| err.into_inner());
-            call_tool_structured(&guard, &name, &args)
+            call_tool_structured_with_redact(&guard, &name, &args, redact)
         })
         .await
         .map_err(|err| McpError::internal_error(format!("tool worker failed: {err}"), None))?;
@@ -114,7 +120,12 @@ pub fn serve(engine: Arc<RwLock<Engine>>) -> Result<()> {
 
 /// Serve MCP over stdio inside an existing Tokio runtime.
 pub async fn serve_async(engine: Arc<RwLock<Engine>>) -> Result<()> {
-    serve_io(engine, rmcp::transport::stdio()).await
+    serve_async_with_redact(engine, crate::redact::redaction_enabled(false)).await
+}
+
+/// Serve MCP over stdio with explicit secret redaction setting.
+pub async fn serve_async_with_redact(engine: Arc<RwLock<Engine>>, redact: bool) -> Result<()> {
+    serve_io_with_redact(engine, rmcp::transport::stdio(), redact).await
 }
 
 /// Serve MCP over any async reader/writer pair (used by stdio and tests).
@@ -123,7 +134,20 @@ where
     R: AsyncRead + Send + Unpin + 'static,
     W: AsyncWrite + Send + Unpin + 'static,
 {
-    let handler = LogFogMcp::new(engine);
+    serve_io_with_redact(engine, transport, crate::redact::redaction_enabled(false)).await
+}
+
+/// Serve MCP over any async reader/writer pair with explicit secret redaction setting.
+pub async fn serve_io_with_redact<R, W>(
+    engine: Arc<RwLock<Engine>>,
+    transport: (R, W),
+    redact: bool,
+) -> Result<()>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+    W: AsyncWrite + Send + Unpin + 'static,
+{
+    let handler = LogFogMcp::with_redact(engine, redact);
     match rmcp::serve_server(handler, transport).await {
         Ok(running) => {
             let _ = running.waiting().await;
@@ -139,18 +163,27 @@ pub fn call_tool_text(engine: &Engine, name: &str, args: &Value) -> Result<Strin
 }
 
 pub fn call_tool_structured(engine: &Engine, name: &str, args: &Value) -> Result<McpToolOutcome> {
+    call_tool_structured_with_redact(engine, name, args, crate::redact::redaction_enabled(false))
+}
+
+pub fn call_tool_structured_with_redact(
+    engine: &Engine,
+    name: &str,
+    args: &Value,
+    redact: bool,
+) -> Result<McpToolOutcome> {
     match name {
-        "logfog_summary" => summary_call(engine, args),
-        "logfog_patterns" => patterns_call(engine, args),
-        "logfog_query" => query_call(engine, args),
-        "logfog_trace" => trace_call(engine, args),
-        "logfog_context" => context_call(engine, args),
-        "logfog_markdown" => markdown_call(engine, args),
+        "logfog_summary" => summary_call(engine, args, redact),
+        "logfog_patterns" => patterns_call(engine, args, redact),
+        "logfog_query" => query_call(engine, args, redact),
+        "logfog_trace" => trace_call(engine, args, redact),
+        "logfog_context" => context_call(engine, args, redact),
+        "logfog_markdown" => markdown_call(engine, args, redact),
         other => Err(anyhow!("unknown tool {other}")),
     }
 }
 
-fn summary_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
+fn summary_call(engine: &Engine, args: &Value, redact: bool) -> Result<McpToolOutcome> {
     let q = args.get("q").and_then(|v| v.as_str()).unwrap_or("");
     let after = args.get("after").and_then(|v| v.as_u64());
     let budget = args
@@ -165,6 +198,7 @@ fn summary_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
             after,
             budget: Some(budget),
             mode: BudgetMode::Mcp,
+            redact,
         },
     )?;
     let redactions = out.data.redactions.total;
@@ -175,7 +209,7 @@ fn summary_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
     })
 }
 
-fn patterns_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
+fn patterns_call(engine: &Engine, args: &Value, redact: bool) -> Result<McpToolOutcome> {
     let level = args.get("level").and_then(|v| v.as_str());
     let service = args.get("service").and_then(|v| v.as_str());
     let mut parts = Vec::new();
@@ -206,6 +240,7 @@ fn patterns_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
             limit: Some(limit),
             budget: Some(budget),
             mode: BudgetMode::Mcp,
+            redact,
         },
     )?;
     let redactions = out.data.redactions.total;
@@ -216,7 +251,7 @@ fn patterns_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
     })
 }
 
-fn query_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
+fn query_call(engine: &Engine, args: &Value, redact: bool) -> Result<McpToolOutcome> {
     let q = args.get("q").and_then(|v| v.as_str()).unwrap_or("");
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
     let after = args.get("after").and_then(|v| v.as_u64());
@@ -240,6 +275,7 @@ fn query_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
             newest_first,
             budget: Some(budget),
             mode: BudgetMode::Mcp,
+            redact,
         },
     )?;
     let redactions = out.data.redactions.total;
@@ -250,7 +286,7 @@ fn query_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
     })
 }
 
-fn trace_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
+fn trace_call(engine: &Engine, args: &Value, redact: bool) -> Result<McpToolOutcome> {
     let id = args
         .get("id")
         .and_then(|v| v.as_str())
@@ -266,6 +302,7 @@ fn trace_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
             id,
             budget: Some(budget),
             mode: BudgetMode::Mcp,
+            redact,
         },
     )?;
     let redactions = out.data.redactions.total;
@@ -276,7 +313,7 @@ fn trace_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
     })
 }
 
-fn context_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
+fn context_call(engine: &Engine, args: &Value, redact: bool) -> Result<McpToolOutcome> {
     let id = args.get("id").and_then(|v| v.as_u64()).map(|n| n as u32);
     let file_id = args
         .get("file_id")
@@ -304,6 +341,7 @@ fn context_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
             lines: n,
             budget: Some(budget),
             mode: BudgetMode::Mcp,
+            redact,
         },
     )?;
     let redactions = out.data.redactions.total;
@@ -314,7 +352,7 @@ fn context_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
     })
 }
 
-fn markdown_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
+fn markdown_call(engine: &Engine, args: &Value, redact: bool) -> Result<McpToolOutcome> {
     let id = args
         .get("id")
         .and_then(|v| v.as_u64())
@@ -335,6 +373,7 @@ fn markdown_call(engine: &Engine, args: &Value) -> Result<McpToolOutcome> {
             lines: n,
             budget: Some(budget),
             mode: BudgetMode::Mcp,
+            redact,
         },
     )?;
     let redactions = out.data.redactions.total;
@@ -353,6 +392,7 @@ pub fn summary_token_guard(engine: &Engine) -> Result<(SummaryResponse, String)>
             after: None,
             budget: Some(DEFAULT_SUMMARY_BUDGET),
             mode: BudgetMode::Mcp,
+            redact: true,
         },
     )?;
     Ok((out.data, out.text))
