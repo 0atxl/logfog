@@ -39,15 +39,21 @@ logfog /var/log/*.log ./logs/**/*.jsonl          # same thing; `ui` is the defau
 # Pipe a dev server straight in. The UI opens immediately and tails stdin.
 pnpm dev 2>&1 | logfog
 
-# Agent-sized answers
+# Agent-sized answers (redacted by default, uniform schema_version=1 JSON)
 logfog summary app.log --json
-logfog patterns app.log --sort rare
+logfog patterns app.log --sort rare --json --budget 1500
 logfog query 'level:error status:>=500' app.log
-logfog query --json 'level:error' app.log    # newest-first; each row has file, line, offset
-logfog markdown --id 0 app.log
-logfog diff before.log after.log
-logfog run --name dev -- npm run dev         # mirror output; spool a session
-logfog mcp --attach dev                      # agent reads that session as it grows
+logfog query --json 'level:error' --budget 2000 app.log  # newest-first; id, seq, file, line, offset
+logfog context --id 0 --json app.log
+logfog markdown --id 0 --budget 2000 app.log
+logfog diff before.log after.log --json
+logfog run --name dev -- npm run dev                     # mirror output; spool a rolling session
+logfog mcp --attach dev                                  # agent reads that session as it grows
+logfog query --attach dev --json --after 42 'level:error' # incremental cursor polling
+
+# Install Agent Skill + MCP configs for Claude Code, Cursor, and Codex (dry-run by default)
+logfog setup --client all --dry-run
+logfog setup --client all --write
 
 # Terminal view (j/k, /, t, q)
 logfog tui app.log
@@ -98,12 +104,10 @@ level:error service:api status:>=500 -service:healthcheck "timeout" /disk full/ 
 
 `http://127.0.0.1:7474`
 
-> The browser explorer is in maintenance mode (bug and security fixes only) while core agent/CLI/MCP milestones land.
-
 - Stacked INFO / WARN / ERROR histogram. Drag across it to brush a time window. The chart itself stays on the text query so the brush does not collapse the range.
 - Facet sidebar with discovered fields and top counts. `+` includes a value, `–` excludes it.
 - Virtualized table. The server pages with `offset` and `limit`.
-- Row drawer: facets, folded stack, **Show context (±20 lines)**, and **Correlate** on `trace_id` / `request_id` / `correlation_id`.
+- Row drawer: facets, folded stack, **Show context (±20 lines)**, **Copy Markdown** (secret-redacted by default via `GET /api/markdown`), and **Correlate** on `trace_id` / `request_id` / `correlation_id`.
 - Patterns tab: Drain templates, severity mix, sparkline, spike note. Click a row to filter `template:<id>`.
 - Live tail via SSE `GET /api/stream` (pause by toggling **Live**). Bookmarks are stored in SQLite.
 
@@ -111,72 +115,99 @@ HTTP:
 
 | Method | Path |
 | --- | --- |
-| GET | `/api/summary` `/api/query` `/api/patterns` `/api/facets` `/api/histogram` `/api/context` `/api/trace` `/api/stream` |
+| GET | `/api/summary` `/api/query` `/api/patterns` `/api/facets` `/api/histogram` `/api/context` `/api/trace` `/api/markdown` `/api/stream` |
 | GET/POST | `/api/bookmarks` `/api/views` |
 
-Context accepts `id`, or `file_id` plus `offset` or `line`, and `n` (default 20).
+Context accepts `id`, or `file_id` plus `offset` or `line`, and `n` (default 20). The interactive browser views display raw local logs, while `GET /api/markdown` (Copy Markdown) redacts secrets by default unless `logfog ui --no-redact` or `LOGFOG_REDACT=0` is set.
 
 ## CLI
 
 | Command | What it prints |
 | --- | --- |
-| `summary` | Totals, span, severity, top error templates, anomaly lines. `--json` for the struct. |
-| `patterns` | Templates. `--sort count\|spike\|rare`, `--level`, `--service`. |
-| `query <EXPR>` | Matching lines. `--json` includes the page metadata. |
-| `trace <ID>` | Chronological events for that trace, request, span, or correlation id. |
-| `markdown` | Markdown packet (`--id` or `--file` + `--line`/`--offset`) with stack, context, and trace. |
-| `diff <A> <B>` | Compare template counts between two files or `run` sessions. |
-| `run` | Mirror a child process to the terminal and spool a named session for `--attach`. |
+| `summary` | Totals, span, severity, top error templates, anomaly lines, `next_cursor`. Supports `-q`, `--after`, `--budget`. |
+| `patterns` | Templates. `--sort count\|spike\|rare`, `--level`, `--service`, `--after`, `--budget`. |
+| `query <EXPR>` | Matching lines. Supports `--after`, `--budget`, `--oldest`. `--json` defaults to newest-first. |
+| `trace <ID>` | Chronological events for that trace, request, span, or correlation id. Supports `--budget`. |
+| `context` | ±N lines and folded stack (`--id` or `--file` + `--line`/`--offset`, `--lines`, `--budget`). |
+| `markdown` | Markdown packet (`--id` or `--file` + `--line`/`--offset`, `--lines`, `--budget`) with stack, context, and trace. |
+| `diff <A> <B>` | Compare template counts between two files or `run` sessions. Supports `--budget`. |
+| `run` | Mirror a child process to the terminal and spool a named rolling session (`--name`, `--append`) for `--attach`. |
+| `setup` | Install `skills/logfog/SKILL.md` and MCP client configs (`--client claude-code\|cursor\|codex\|all`, `--project\|--user`, `--dry-run\|--write`, `--skill-only`, `--attach`). |
 | `ui` | Loopback explorer. This is the default when the first argument is a path. |
 | `tui` | Full-screen list. |
 | `mcp` | JSON-RPC MCP server. Logs go to stderr; stdout is the protocol. |
 
-Every command accepts `--json` where it prints data. `summary` and `patterns` also honor `-q`. `--attach <session>` works across `mcp`, `ui`, `summary`, `patterns`, `query`, `trace`, `markdown`, and `tui`.
+Every data command accepts `--json` and emits a uniform root JSON object carrying `schema_version: 1`, `truncated`, `remaining`, `estimated_tokens`, and `redactions` (`{ total, by_kind }`), sharing the exact same schema as MCP `structuredContent`. `--attach <session>` works across `mcp`, `ui`, `summary`, `patterns`, `query`, `trace`, `context`, `markdown`, and `tui`.
+
+### Token budgets & cursor polling
+
+- **`--budget N`** (CLI) and **`token_budget`** (MCP) share one structural budgeting pipeline across `summary`, `patterns`, `query`, `trace`, `context`, `markdown`, and `diff`. CLI `--json --budget N` caps the actual serialized JSON size without ever emitting invalid JSON; CLI text and MCP cap rendered text and keep MCP `structuredContent` aligned to the identical kept items. CLI is unlimited unless `--budget N` is passed (except `summary` text, which defaults to 500 tokens); MCP defaults to 500 for `logfog_summary` and 2000 for the other 5 tools.
+- **Monotonic `seq` & `--after`:** Every event carries a 1-based monotonic `seq`. Pass `--after <seq>` (CLI) or `after` (MCP) to `query`, `patterns`, or `summary` to fetch only events with `seq > after`. `next_cursor` always advances to the high-watermark even when a filter matches zero new events. If a rolling spool evicts events past your cursor or a `logfog run` session restarts fresh, `cursor_reset: true` is set and the current live window is returned so agents recover in a single call.
+
+### Secret redaction
+
+Secret redaction is **on by default** for all CLI outputs (text and `--json`), all MCP tools (`_meta.redactions` plus `redactions` in `structuredContent`), and browser Copy as Markdown (`GET /api/markdown`). Detectors cover PEM private keys, JWTs, Bearer tokens, `Authorization:` headers, AWS access keys and secret access keys, GitHub/Slack/Stripe/API tokens, URL credentials (`scheme://user:pass@host`), and sensitive `key=value`/JSON fields (`password`, `secret`, `api_key`, `token`, etc.), replacing them with `<redacted:kind>`. Redaction runs at the output projection layer (benign IPs, emails, and host:port URLs stay intact, and raw index bytes/queries stay untouched). Opt out with `--no-redact` or `LOGFOG_REDACT=0`.
+
+## Agent Skill & Setup
+
+LogFog ships an [Agent Skills](https://agentskills.io/specification)-compatible skill at [`skills/logfog/SKILL.md`](skills/logfog/SKILL.md) (embedded in the binary) and a safe installer command:
+
+```bash
+# Preview exact diffs without writing anything (default: --project, --client all, --dry-run)
+logfog setup
+
+# Install into the current project (.agents/skills, .claude/skills, .mcp.json, .cursor/mcp.json, .codex/config.toml)
+logfog setup --write
+
+# Install globally for one client, or attach MCP to a custom session / log files
+logfog setup --write --user --client claude-code --attach api
+logfog setup --write --client cursor ./logs/app.jsonl
+logfog setup --write --skill-only
+```
+
+`logfog setup` defaults to `--dry-run`, backs up any modified existing file to `<file>.logfog.bak`, preserves unrelated keys and TOML comments, is idempotent on repeated runs, and never touches log files.
 
 ## MCP
 
-Tools, all read-only (`readOnlyHint: true`, `openWorldHint: false`):
+Tools, all read-only (`readOnlyHint: true`, `openWorldHint: false`), each advertising a Draft 2020-12 `outputSchema` and returning both concise text `content` and validated JSON `structuredContent`:
 
-| Tool | Budget |
+| Tool | Budget & Parameters |
 | --- | --- |
-| `logfog_summary` | Under 500 tokens: totals, span, severity, top 10 error templates, anomaly windows. |
-| `logfog_patterns` | Templates filtered by `level`, `service`, or `q`. Sort `count`, `spike`, or `rare`. |
-| `logfog_query` | Facet, regex, and time queries. Deduped, hard line cap and `token_budget` (default 2000). Each row includes `id`, `file`, `line`, `offset`. |
-| `logfog_trace` | Chronological cross-service lifecycle for one id. |
-| `logfog_context` | ±N lines and the folded stack for an event `id`, or `file_id` plus `line` or `offset`. |
-| `logfog_markdown` | Markdown packet for one event `id`: stack, ±N context lines, and correlated trace. |
+| `logfog_summary` | Default 500 tokens (`q`, `after`, `token_budget`): totals, span, severity, top 10 error templates, anomaly windows, `next_cursor`. |
+| `logfog_patterns` | Default 2000 tokens (`level`, `service`, `q`, `sort`: `count`\|`spike`\|`rare`, `limit`, `after`, `token_budget`). |
+| `logfog_query` | Default 2000 tokens (`q`, `limit`, `after`, `token_budget`, `newest_first`). Deduped; each row includes `id`, `seq`, `file_id`, `line`, `offset`. |
+| `logfog_trace` | Default 2000 tokens (`id`, `token_budget`): chronological cross-service lifecycle. |
+| `logfog_context` | Default 2000 tokens (`id`, or `file_id` + `line`/`offset`, `lines`, `token_budget`): ±N lines and folded stack. |
+| `logfog_markdown` | Default 2000 tokens (`id`, `lines`, `token_budget`): Markdown packet with stack, ±N context lines, and correlated trace. |
 
-The server speaks newline-delimited JSON-RPC 2.0 on stdio, supporting both modern MCP `2026-07-28` (`server/discover` and per-request `_meta`) and legacy `initialize` clients (`2025-11-25`, `2025-06-18`, `2024-11-05`). Tool failures return `isError: true` results rather than protocol errors.
+The server speaks newline-delimited JSON-RPC 2.0 on stdio, supporting both modern MCP `2026-07-28` (`server/discover` and per-request `_meta`) and legacy `initialize` clients (`2025-11-25`, `2025-06-18`, `2024-11-05`). Tool results carry `_meta.estimated_tokens` and `_meta.redactions`, and tool failures return `isError: true` results rather than protocol errors.
 
-### Cursor
+### Client configs
 
-`.cursor/mcp.json`:
+Run `logfog setup --write` to generate these automatically, or configure manually:
 
-```json
-{
-  "mcpServers": {
-    "logfog": {
-      "command": "logfog",
-      "args": ["mcp", "./logs/app.jsonl"]
-    }
-  }
-}
-```
-
-### Claude Code
+`.cursor/mcp.json` / `.mcp.json` (Claude Code):
 
 ```json
 {
   "mcpServers": {
     "logfog": {
       "command": "logfog",
-      "args": ["mcp", "/var/log/app/app.log"]
+      "args": ["mcp", "--attach", "dev"]
     }
   }
 }
 ```
 
-Pass every file, glob, `--ssh`, `--docker`, or `--journald` source as arguments to `logfog mcp`. The tools query that dataset; they do not open arbitrary paths later.
+`.codex/config.toml` (Codex):
+
+```toml
+[mcp_servers.logfog]
+command = "logfog"
+args = ["mcp", "--attach", "dev"]
+```
+
+Pass every file, glob, `--attach`, `--ssh`, `--docker`, or `--journald` source as arguments to `logfog mcp`. The tools query that dataset; they do not open arbitrary paths later.
 
 ## What gets parsed
 
@@ -212,7 +243,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Fixtures live in `tests/fixtures/`. Coverage includes mixed-format ingest (pino levels, logfmt, text, Python/Rust/Node/Go stacks, ANSI), byte-offset round trips, facet queries, Drain templates, the HTTP API, MCP JSON-RPC tool calls, and a live-append scaling check. GitHub Actions runs fmt, clippy, `cargo test`, and a locked `cargo check` on Rust 1.88.
+Fixtures live in `tests/fixtures/` (including pinned contract goldens in `tests/fixtures/golden/`). Coverage includes mixed-format ingest (pino levels, logfmt, text, Python/Rust/Node/Go stacks, ANSI), byte-offset round trips, facet queries, Drain templates, rolling spool eviction, unified JSON contract goldens, cursor polling and reset handling, `--budget` capping, secret redaction, Agent Skill frontmatter and `logfog setup` idempotency, the HTTP API, MCP JSON-RPC tool calls, external `rmcp` client conformance, and a live-append scaling check. GitHub Actions runs fmt, clippy, `cargo test`, `@modelcontextprotocol/inspector --cli --strict` conformance, and a locked `cargo check` on Rust 1.88.
 
 ## Limitations
 
