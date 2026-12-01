@@ -16,6 +16,7 @@ pub mod query;
 pub mod redact;
 pub mod run;
 pub mod session;
+pub mod setup;
 pub mod sources;
 pub mod spool;
 pub mod state;

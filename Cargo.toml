@@ -50,5 +50,6 @@ flate2 = "1"
 http-body-util = "0.1"
 rmcp = { version = "3.12", default-features = false, features = ["client", "transport-child-process"] }
 tempfile = "3"
+toml = "0.8"
 tower = { version = "0.5", features = ["util"] }
 zstd = "0.13"

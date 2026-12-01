@@ -6,6 +6,7 @@ use crate::contract::{
 };
 use crate::engine::{self, Engine, LoadRequest};
 use crate::mcp;
+use crate::setup::{self, ClientTarget, SetupOpts, SetupScope};
 use crate::tui;
 use crate::web::{self, ServeOpts};
 use anyhow::{anyhow, Result};
@@ -48,6 +49,8 @@ enum Command {
     Diff(DiffArgs),
     /// Run a command, mirror its output, and keep a session spool.
     Run(RunArgs),
+    /// Install the LogFog Agent Skill and MCP client configs (defaults to --dry-run).
+    Setup(SetupArgs),
 }
 
 #[derive(Args, Debug)]
@@ -178,6 +181,39 @@ struct RunArgs {
 }
 
 #[derive(Args, Debug)]
+struct SetupArgs {
+    /// Target client to configure (`claude-code`, `cursor`, `codex`, or `all`).
+    #[arg(long, value_enum, default_value_t = ClientTarget::All)]
+    client: ClientTarget,
+    /// Install into the current project directory (default).
+    #[arg(long, conflicts_with = "user")]
+    project: bool,
+    /// Install into the user's home directory (`~/.agents/skills`, `~/.claude.json`, etc.).
+    #[arg(long, conflicts_with = "project")]
+    user: bool,
+    /// Preview exact diffs without writing any files (default).
+    #[arg(long, conflicts_with = "write")]
+    dry_run: bool,
+    /// Apply the planned edits, backing up any modified files to `<file>.logfog.bak`.
+    #[arg(long, conflicts_with = "dry_run")]
+    write: bool,
+    /// Install only the Agent Skill (`SKILL.md`); skip MCP client config files.
+    #[arg(long)]
+    skill_only: bool,
+    /// Binary path/command written to MCP client configs.
+    #[arg(long, default_value = "logfog")]
+    command: String,
+    /// Named `logfog run` session for MCP `--attach` (defaults to `dev` when no paths are given).
+    #[arg(long)]
+    attach: Option<String>,
+    /// Print JSON report instead of text.
+    #[arg(long)]
+    json: bool,
+    /// Optional log files or globs to pass to `logfog mcp` instead of `--attach dev`.
+    paths: Vec<String>,
+}
+
+#[derive(Args, Debug)]
 struct TraceArgs {
     /// trace_id, request_id, span_id, or correlation_id value.
     id: String,
@@ -199,7 +235,33 @@ pub fn run() -> Result<()> {
         Command::Markdown(args) => cmd_markdown(args),
         Command::Diff(args) => cmd_diff(args),
         Command::Run(args) => crate::run::run_command(args.name, args.append, &args.cmd),
+        Command::Setup(args) => cmd_setup(args),
     }
+}
+
+fn cmd_setup(args: SetupArgs) -> Result<()> {
+    let scope = if args.user {
+        SetupScope::User
+    } else {
+        SetupScope::Project
+    };
+    let report = setup::run_setup(&SetupOpts {
+        client: args.client,
+        scope,
+        write: args.write,
+        skill_only: args.skill_only,
+        command: args.command,
+        attach: args.attach,
+        paths: args.paths,
+        project_dir: None,
+        home_dir: None,
+    })?;
+    if args.json {
+        println!("{}", contract::to_pretty_json(&report)?);
+    } else {
+        println!("{}", setup::render_setup_text(&report));
+    }
+    Ok(())
 }
 
 fn cmd_mcp(common: Common) -> Result<()> {
@@ -621,6 +683,7 @@ fn is_command(arg: &str) -> bool {
             | "markdown"
             | "diff"
             | "run"
+            | "setup"
     )
 }
 
@@ -646,6 +709,8 @@ fn is_flag_value(args: &[String], arg: &str) -> bool {
         "--line",
         "--offset",
         "--lines",
+        "--client",
+        "--command",
     ];
     args.windows(2)
         .any(|w| values.contains(&w[0].as_str()) && w[1] == arg)

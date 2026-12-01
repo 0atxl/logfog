@@ -17,7 +17,7 @@ fn bin() -> Command {
 fn subcommands_accept_help() {
     for cmd in [
         "summary", "patterns", "query", "trace", "context", "ui", "tui", "mcp", "markdown", "diff",
-        "run",
+        "run", "setup",
     ] {
         bin().args([cmd, "--help"]).assert().success();
     }
