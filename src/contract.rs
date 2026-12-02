@@ -369,6 +369,9 @@ pub fn build_summary(
     };
 
     if let Some(budget) = opts.budget {
+        if opts.mode == BudgetMode::Json {
+            resp.estimated_tokens = budget;
+        }
         loop {
             let cur = match opts.mode {
                 BudgetMode::Json => pretty_json_tokens(&resp),
@@ -925,6 +928,9 @@ pub fn build_context(
     };
 
     if let Some(budget) = opts.budget {
+        if opts.mode == BudgetMode::Json {
+            resp.estimated_tokens = budget;
+        }
         let mut pop_after_next = true;
         loop {
             let cur = match opts.mode {
@@ -1149,7 +1155,8 @@ pub fn build_markdown(
             );
             let cur = match opts.mode {
                 BudgetMode::Json => {
-                    let cand = make_resp(&ctx, md, truncated, remaining, cur_red);
+                    let mut cand = make_resp(&ctx, md, truncated, remaining, cur_red);
+                    cand.estimated_tokens = budget;
                     pretty_json_tokens(&cand)
                 }
                 BudgetMode::Text | BudgetMode::Mcp => estimate_tokens(&md),
@@ -1230,21 +1237,23 @@ pub fn build_markdown(
                 }
             }
             BudgetMode::Json => {
-                let empty_resp = make_resp(
+                let mut empty_resp = make_resp(
                     &ctx,
                     String::new(),
                     true,
                     remaining.max(1),
                     final_red.clone(),
                 );
+                empty_resp.estimated_tokens = budget;
                 let overhead = pretty_json_tokens(&empty_resp);
-                let cur_resp = make_resp(
+                let mut cur_resp = make_resp(
                     &ctx,
                     markdown.clone(),
                     truncated,
                     remaining,
                     final_red.clone(),
                 );
+                cur_resp.estimated_tokens = budget;
                 if pretty_json_tokens(&cur_resp) > budget {
                     truncated = true;
                     remaining = remaining.max(1);

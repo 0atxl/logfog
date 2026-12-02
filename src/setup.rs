@@ -329,6 +329,10 @@ fn write_atomic_with_backup(
     };
     let tmp = tmp_path_for(path);
     fs::write(&tmp, planned.as_bytes()).with_context(|| format!("write {}", tmp.display()))?;
+    #[cfg(windows)]
+    if path.exists() {
+        fs::remove_file(path).with_context(|| format!("replace {}", path.display()))?;
+    }
     fs::rename(&tmp, path)
         .with_context(|| format!("rename {} to {}", tmp.display(), path.display()))?;
     Ok(backup_path)

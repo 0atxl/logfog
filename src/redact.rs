@@ -78,6 +78,8 @@ fn fast_ac() -> &'static AhoCorasick {
             "token=",
             "\"token\"",
             "token:",
+            "token ",
+            "token\t",
         ];
         AhoCorasickBuilder::new()
             .ascii_case_insensitive(true)
@@ -482,6 +484,8 @@ mod tests {
                 "url_creds",
             ),
             ("password=hunter2 user=alice".into(), "kv_secret"),
+            ("auth failed token = myval123456789".into(), "kv_secret"),
+            ("auth failed token : myval987654321".into(), "kv_secret"),
             (pem, "private_key"),
         ];
 
@@ -508,6 +512,7 @@ mod tests {
             "INFO 10.0.0.1 alice@example.com GET https://api.example.com:8443/v1/items 200",
             "Failed password for alice from 10.0.0.8",
             "User <*> logged in from <*>",
+            "invalid token count 42",
             r#"{"level":"info","msg":"health ok","status":200,"token":null}"#,
         ];
         for line in benign {
