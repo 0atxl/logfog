@@ -12,6 +12,7 @@ use crate::contract::{
 };
 use crate::engine::Engine;
 use crate::types::estimate_tokens;
+use crate::SharedEngine;
 use anyhow::{anyhow, Result};
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
@@ -21,21 +22,21 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer, ServerInitializeError};
 use rmcp::{ErrorData as McpError, ServerHandler};
 use serde_json::{json, Value};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 #[derive(Clone)]
 pub struct LogFogMcp {
-    engine: Arc<RwLock<Engine>>,
+    engine: SharedEngine,
     redact: bool,
 }
 
 impl LogFogMcp {
-    pub fn new(engine: Arc<RwLock<Engine>>) -> Self {
+    pub fn new(engine: SharedEngine) -> Self {
         Self::with_redact(engine, crate::redact::redaction_enabled(false))
     }
 
-    pub fn with_redact(engine: Arc<RwLock<Engine>>, redact: bool) -> Self {
+    pub fn with_redact(engine: SharedEngine, redact: bool) -> Self {
         Self { engine, redact }
     }
 }
@@ -89,7 +90,7 @@ impl ServerHandler for LogFogMcp {
         let name = request.name.into_owned();
         let args = Value::Object(request.arguments.unwrap_or_default());
         let outcome = tokio::task::spawn_blocking(move || {
-            let guard = engine.read().unwrap_or_else(|err| err.into_inner());
+            let guard = engine.read();
             call_tool_structured_with_redact(&guard, &name, &args, redact)
         })
         .await
@@ -113,23 +114,23 @@ impl ServerHandler for LogFogMcp {
 }
 
 /// Serve MCP over stdio using a dedicated Tokio runtime.
-pub fn serve(engine: Arc<RwLock<Engine>>) -> Result<()> {
+pub fn serve(engine: SharedEngine) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(serve_async(engine))
 }
 
 /// Serve MCP over stdio inside an existing Tokio runtime.
-pub async fn serve_async(engine: Arc<RwLock<Engine>>) -> Result<()> {
+pub async fn serve_async(engine: SharedEngine) -> Result<()> {
     serve_async_with_redact(engine, crate::redact::redaction_enabled(false)).await
 }
 
 /// Serve MCP over stdio with explicit secret redaction setting.
-pub async fn serve_async_with_redact(engine: Arc<RwLock<Engine>>, redact: bool) -> Result<()> {
+pub async fn serve_async_with_redact(engine: SharedEngine, redact: bool) -> Result<()> {
     serve_io_with_redact(engine, rmcp::transport::stdio(), redact).await
 }
 
 /// Serve MCP over any async reader/writer pair (used by stdio and tests).
-pub async fn serve_io<R, W>(engine: Arc<RwLock<Engine>>, transport: (R, W)) -> Result<()>
+pub async fn serve_io<R, W>(engine: SharedEngine, transport: (R, W)) -> Result<()>
 where
     R: AsyncRead + Send + Unpin + 'static,
     W: AsyncWrite + Send + Unpin + 'static,
@@ -139,7 +140,7 @@ where
 
 /// Serve MCP over any async reader/writer pair with explicit secret redaction setting.
 pub async fn serve_io_with_redact<R, W>(
-    engine: Arc<RwLock<Engine>>,
+    engine: SharedEngine,
     transport: (R, W),
     redact: bool,
 ) -> Result<()>

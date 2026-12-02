@@ -162,6 +162,9 @@ pub struct RollingSpoolWriter {
     segment_cap: u64,
     segments: Vec<SegmentInfo>,
     active_file: File,
+    /// Cached read-only file descriptors per active segment so concurrent
+    /// `read_range` queries avoid per-row `open()`/`close()` VFS churn.
+    handles: HashMap<u64, File>,
     total_disk_bytes: u64,
     auto_cleanup: bool,
 }
@@ -224,10 +227,12 @@ impl RollingSpoolWriter {
             segment_cap,
             segments,
             active_file,
+            handles: HashMap::new(),
             total_disk_bytes,
             auto_cleanup,
         };
         writer.evict_if_over_cap();
+        writer.sync_handles();
         Ok(writer)
     }
 
@@ -281,6 +286,9 @@ impl RollingSpoolWriter {
             .append(true)
             .open(&path)?;
         self.active_file = file;
+        if let Ok(read_handle) = File::open(&path) {
+            self.handles.insert(next_seq, read_handle);
+        }
         self.segments.push(SegmentInfo {
             seq: next_seq,
             start: next_start,
@@ -293,13 +301,24 @@ impl RollingSpoolWriter {
     fn evict_if_over_cap(&mut self) {
         while self.segments.len() > 1 && self.total_disk_bytes > self.retain_bytes {
             let oldest = self.segments.remove(0);
+            self.handles.remove(&oldest.seq);
             self.total_disk_bytes = self.total_disk_bytes.saturating_sub(oldest.len);
             let _ = fs::remove_file(&oldest.path);
         }
     }
 
+    fn sync_handles(&mut self) {
+        for seg in &self.segments {
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.handles.entry(seg.seq) {
+                if let Ok(file) = File::open(&seg.path) {
+                    entry.insert(file);
+                }
+            }
+        }
+    }
+
     pub fn read_range(&self, start: u64, end: u64) -> Vec<u8> {
-        read_segments_range(&self.segments, None, start, end)
+        read_segments_range(&self.segments, Some(&self.handles), start, end)
     }
 }
 

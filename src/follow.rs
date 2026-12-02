@@ -1,21 +1,21 @@
-//! Live tail: notify + poll for files, and line streaming for stdin, SSH, Docker, journald.
+//! Live tail: notify + poll for files, and micro-batched parse-outside-lock
+//! line streaming for stdin, SSH, Docker, and journald.
 
 use crate::engine::Engine;
 use crate::sources;
 use crate::types::{Origin, SourceKind};
+use crate::SharedEngine;
 use anyhow::Result;
 use notify::Watcher;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::broadcast;
 
-pub async fn follow_path(
-    engine: Arc<RwLock<Engine>>,
-    path: PathBuf,
-    tx: broadcast::Sender<String>,
-) {
+const BATCH_MAX_BYTES: usize = 64 * 1024;
+const BATCH_MAX_LINES: usize = 256;
+
+pub async fn follow_path(engine: SharedEngine, path: PathBuf, tx: broadcast::Sender<String>) {
     let parent = path
         .parent()
         .unwrap_or(std::path::Path::new("."))
@@ -42,16 +42,18 @@ pub async fn follow_path(
             _ = wake_rx.recv() => {}
             _ = ticker.tick() => {}
         }
-        let ids = {
-            let mut eng = engine.write().unwrap_or_else(|e| e.into_inner());
-            eng.poll_path(&path).unwrap_or_default()
-        };
+        let eng = engine.clone();
+        let p = path.clone();
+        let ids =
+            tokio::task::spawn_blocking(move || eng.write().poll_path(&p).unwrap_or_default())
+                .await
+                .unwrap_or_default();
         broadcast_ids(&engine, &tx, ids).await;
     }
 }
 
 pub async fn follow_session(
-    engine: Arc<RwLock<Engine>>,
+    engine: SharedEngine,
     file_id: u32,
     session_dir: PathBuf,
     tx: broadcast::Sender<String>,
@@ -79,48 +81,40 @@ pub async fn follow_session(
             _ = wake_rx.recv() => {}
             _ = ticker.tick() => {}
         }
-        let ids = {
-            let mut eng = engine.write().unwrap_or_else(|e| e.into_inner());
-            eng.poll_file(file_id).unwrap_or_default()
-        };
+        let eng = engine.clone();
+        let ids =
+            tokio::task::spawn_blocking(move || eng.write().poll_file(file_id).unwrap_or_default())
+                .await
+                .unwrap_or_default();
         broadcast_ids(&engine, &tx, ids).await;
     }
 }
 
-pub async fn follow_stdin(engine: Arc<RwLock<Engine>>, tx: broadcast::Sender<String>) {
-    let file_id = {
-        let mut eng = engine.write().unwrap_or_else(|e| e.into_inner());
-        eng.ensure_stdin()
+pub async fn follow_stdin(engine: SharedEngine, tx: broadcast::Sender<String>) {
+    let (file_id, origin) = {
+        let mut eng = engine.write();
+        let id = eng.ensure_stdin();
+        let origin = eng.index.file(id).origin.clone();
+        (id, origin)
     };
     let stdin = tokio::io::stdin();
-    let mut lines = BufReader::new(stdin).lines();
-    loop {
-        match lines.next_line().await {
-            Ok(Some(line)) => {
-                let mut bytes = line.into_bytes();
-                bytes.push(b'\n');
-                let ids = {
-                    let mut eng = engine.write().unwrap_or_else(|e| e.into_inner());
-                    eng.append_bytes(file_id, &bytes, true)
-                };
-                broadcast_ids(&engine, &tx, ids).await;
-            }
-            Ok(None) => break,
-            Err(err) => {
-                eprintln!("logfog: stdin: {err}");
-                break;
-            }
-        }
-    }
-    let ids = {
-        let mut eng = engine.write().unwrap_or_else(|e| e.into_inner());
-        eng.append_bytes(file_id, &[], false)
-    };
+    pump_lines(
+        engine.clone(),
+        file_id,
+        origin,
+        BufReader::new(stdin),
+        tx.clone(),
+    )
+    .await;
+    let eng = engine.clone();
+    let ids = tokio::task::spawn_blocking(move || eng.write().append_bytes(file_id, &[], false))
+        .await
+        .unwrap_or_default();
     broadcast_ids(&engine, &tx, ids).await;
 }
 
 pub async fn follow_command(
-    engine: Arc<RwLock<Engine>>,
+    engine: SharedEngine,
     program: &str,
     args: Vec<String>,
     origin: Origin,
@@ -139,70 +133,109 @@ pub async fn follow_command(
         }
     };
     let file_id = {
-        let mut eng = engine.write().unwrap_or_else(|e| e.into_inner());
-        eng.ingest_live_stream(origin)
+        let mut eng = engine.write();
+        eng.ingest_live_stream(origin.clone())
     };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let engine_out = engine.clone();
     let tx_out = tx.clone();
+    let origin_out = origin.clone();
     let out_task = tokio::spawn(async move {
         if let Some(stdout) = stdout {
-            pump_lines(engine_out, file_id, BufReader::new(stdout), tx_out).await;
+            pump_lines(
+                engine_out,
+                file_id,
+                origin_out,
+                BufReader::new(stdout),
+                tx_out,
+            )
+            .await;
         }
     });
     let engine_err = engine.clone();
     let tx_err = tx.clone();
     let err_task = tokio::spawn(async move {
         if let Some(stderr) = stderr {
-            pump_lines(engine_err, file_id, BufReader::new(stderr), tx_err).await;
+            pump_lines(engine_err, file_id, origin, BufReader::new(stderr), tx_err).await;
         }
     });
     let _ = child.wait().await;
     let _ = out_task.await;
     let _ = err_task.await;
-    let ids = {
-        let mut eng = engine.write().unwrap_or_else(|e| e.into_inner());
-        eng.append_bytes(file_id, &[], false)
-    };
+    let eng = engine.clone();
+    let ids = tokio::task::spawn_blocking(move || eng.write().append_bytes(file_id, &[], false))
+        .await
+        .unwrap_or_default();
     broadcast_ids(&engine, &tx, ids).await;
 }
 
 async fn pump_lines<R>(
-    engine: Arc<RwLock<Engine>>,
+    engine: SharedEngine,
     file_id: u32,
-    reader: BufReader<R>,
+    origin: Origin,
+    mut reader: BufReader<R>,
     tx: broadcast::Sender<String>,
 ) where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let mut lines = reader.lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let mut bytes = line.into_bytes();
-        bytes.push(b'\n');
-        let ids = {
-            let mut eng = engine.write().unwrap_or_else(|e| e.into_inner());
-            eng.append_bytes(file_id, &bytes, true)
-        };
+    let mut batch = Vec::with_capacity(4096);
+    loop {
+        batch.clear();
+        let mut line = Vec::new();
+        match reader.read_until(b'\n', &mut line).await {
+            Ok(0) => break,
+            Ok(_) => {
+                if !line.ends_with(b"\n") {
+                    line.push(b'\n');
+                }
+                batch.extend_from_slice(&line);
+            }
+            Err(_) => break,
+        }
+        // Drain any additional complete lines already sitting in `BufReader`'s internal buffer
+        // without blocking, keeping interactive latency zero while amortizing lock acquisitions
+        // during bursts.
+        let mut lines_in_batch = 1usize;
+        while lines_in_batch < BATCH_MAX_LINES && batch.len() < BATCH_MAX_BYTES {
+            let buffered = reader.buffer();
+            let Some(nl) = memchr::memchr(b'\n', buffered) else {
+                break;
+            };
+            let take = nl + 1;
+            batch.extend_from_slice(&buffered[..take]);
+            reader.consume(take);
+            lines_in_batch += 1;
+        }
+
+        let chunk = std::mem::take(&mut batch);
+        let eng = engine.clone();
+        let orig = origin.clone();
+        let ids = tokio::task::spawn_blocking(move || {
+            // Parse & Drain-tokenize completely outside the write lock.
+            let prepared = Engine::prepare_lines(&chunk, &orig, true);
+            eng.write().append_prepared(file_id, &chunk, prepared, true)
+        })
+        .await
+        .unwrap_or_default();
         broadcast_ids(&engine, &tx, ids).await;
     }
 }
 
-async fn broadcast_ids(
-    engine: &Arc<RwLock<Engine>>,
-    tx: &broadcast::Sender<String>,
-    ids: Vec<u32>,
-) {
-    if ids.is_empty() {
+async fn broadcast_ids(engine: &SharedEngine, tx: &broadcast::Sender<String>, ids: Vec<u32>) {
+    if ids.is_empty() || tx.receiver_count() == 0 {
         return;
     }
-    let payloads: Vec<String> = {
-        let eng = engine.read().unwrap_or_else(|e| e.into_inner());
+    let eng = engine.clone();
+    let payloads: Vec<String> = tokio::task::spawn_blocking(move || {
+        let guard = eng.read();
         ids.into_iter()
-            .filter_map(|id| eng.preview(id))
+            .filter_map(|id| guard.preview(id))
             .filter_map(|ev| serde_json::to_string(&ev).ok())
             .collect()
-    };
+    })
+    .await
+    .unwrap_or_default();
     for payload in payloads {
         let _ = tx.send(payload);
     }

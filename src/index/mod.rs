@@ -8,12 +8,14 @@
 //! `service`) using per-event flag bits. Raw payloads are never copied.
 
 mod compact;
+pub mod posting;
 pub mod sketch;
 
 use crate::index::compact::{
     hash_str64, BlockEntries, CorrelationMap, DecodedVal, FacetStorage, Packed, PackedVal,
     FLAG_ELIDED_HOST, FLAG_ELIDED_SERVICE, FLAG_ELIDED_SOURCE, FLAG_TIME_PARSED,
 };
+use crate::index::posting::{BlockBitmap, FacetKeyVal, PostingIndex};
 use crate::index::sketch::SpaceSaving;
 use crate::parser::{ParsedEvent, RawGroup};
 use crate::spool::{RollingSpoolReader, RollingSpoolWriter};
@@ -78,6 +80,10 @@ impl<'a> FacetRef<'a> {
     }
 }
 
+pub(crate) const OVERRIDE_SOURCE: u8 = 1 << 0;
+pub(crate) const OVERRIDE_HOST: u8 = 1 << 1;
+pub(crate) const OVERRIDE_SERVICE: u8 = 1 << 2;
+
 struct Block {
     file_id: u32,
     base_offset: u64,
@@ -85,6 +91,11 @@ struct Block {
     base_line: u32,
     end_line: u32,
     base_ts_ns: i64,
+    min_ts_ns: i64,
+    max_ts_ns: i64,
+    /// Counts of timed (`ts_ns > 0`) events per histogram band `[info, warn, error]`.
+    timed_band_counts: [u16; 3],
+    all_have_ts: bool,
     len: u16,
     evicted: bool,
     entries: BlockEntries,
@@ -100,11 +111,54 @@ impl Block {
             base_line,
             end_line: base_line,
             base_ts_ns,
+            min_ts_ns: 0,
+            max_ts_ns: 0,
+            timed_band_counts: [0; 3],
+            all_have_ts: true,
             len: 0,
             evicted: false,
             entries: BlockEntries::new_open(BLOCK_LINES.min(32)),
             facets: FacetStorage::new_open(),
         }
+    }
+
+    #[inline]
+    fn full_mask(&self) -> u128 {
+        if self.len as usize >= BLOCK_LINES {
+            u128::MAX
+        } else if self.len == 0 {
+            0
+        } else {
+            (1u128 << self.len) - 1
+        }
+    }
+
+    #[inline]
+    fn overlaps_time(&self, lo: Option<i64>, hi: Option<i64>) -> bool {
+        if lo.is_none() && hi.is_none() {
+            return true;
+        }
+        if self.max_ts_ns <= 0 {
+            return false;
+        }
+        if lo.is_some_and(|l| self.max_ts_ns < l) {
+            return false;
+        }
+        if hi.is_some_and(|h| self.min_ts_ns > h) {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn contained_in_time(&self, lo: Option<i64>, hi: Option<i64>) -> bool {
+        if lo.is_none() && hi.is_none() {
+            return true;
+        }
+        self.all_have_ts
+            && self.min_ts_ns > 0
+            && lo.is_none_or(|l| self.min_ts_ns >= l)
+            && hi.is_none_or(|h| self.max_ts_ns <= h)
     }
 
     fn seal(&mut self) {
@@ -323,6 +377,9 @@ pub struct IndexedFile {
     /// Lowest logical offset when this file was first opened (non-zero if a rolling
     /// spool had already evicted segments before this process attached).
     pub initial_min_retained_offset: u64,
+    /// Bitmask of `OVERRIDE_*` flags indicating whether any event in this file overrode
+    /// its default `source`, `host`, or `service` origin facet.
+    pub origin_overrides: u8,
     /// Monotonic block sequence IDs owned by this file in offset/line order.
     pub block_seqs: VecDeque<u64>,
 }
@@ -341,6 +398,10 @@ pub struct LogIndex {
     /// key id -> Space-Saving heavy-hitter sketch (`k = 256`).
     facet_counts: HashMap<u16, SpaceSaving>,
     correlation: CorrelationMap,
+    pub(crate) postings: PostingIndex,
+    /// True while every appended event is non-decreasing in `(ts_ns <= 0, ts_ns, file_id, offset)`.
+    ts_monotonic: bool,
+    last_order_key: Option<(bool, i64, u32, u64)>,
     pub level_counts: [u64; 7],
     pub min_ts: i64,
     pub max_ts: i64,
@@ -368,6 +429,9 @@ impl LogIndex {
             key_names: Vec::new(),
             facet_counts: HashMap::new(),
             correlation: CorrelationMap::new(),
+            postings: PostingIndex::new(),
+            ts_monotonic: true,
+            last_order_key: None,
             level_counts: [0; 7],
             min_ts: 0,
             max_ts: 0,
@@ -557,15 +621,31 @@ impl LogIndex {
         };
 
         let flags = if parsed_ts > 0 { FLAG_TIME_PARSED } else { 0 } | elided_flags;
-        self.push_packed(file_id, group, ts, level, template_id, flags);
-        let pairs = self.pack_facets_into_last_block(&parsed.facets, elided_flags);
+        let (block_seq, slot) = self.push_packed(file_id, group, ts, level, template_id, flags);
+        let packed_facets = self.pack_facets_into_last_block(file_id, &parsed.facets, elided_flags);
+        let pairs: Vec<(u16, PackedVal)> =
+            packed_facets.iter().map(|&(k, pv, _, _)| (k, pv)).collect();
         self.observe_facets(id, &parsed.facets);
+        self.postings
+            .record_event(block_seq as u32, slot, level, template_id);
+        for &(_, _, posting_kid, fkv) in &packed_facets {
+            if let Some(kid) = posting_kid {
+                self.postings.record_facet(kid, fkv, block_seq as u32, slot);
+            }
+        }
         if let Some(block) = self.blocks.back_mut() {
             block.facets.push_event_facets(&pairs);
             if block.len as usize >= BLOCK_LINES {
                 block.seal();
             }
         }
+        let order_key = (ts <= 0, ts, file_id, group.offset);
+        if let Some(prev) = self.last_order_key {
+            if order_key < prev {
+                self.ts_monotonic = false;
+            }
+        }
+        self.last_order_key = Some(order_key);
         let file = &mut self.files[file_id as usize];
         if ts > 0 {
             file.last_ts_ns = ts;
@@ -633,8 +713,14 @@ impl LogIndex {
             file.block_seqs.clear();
             file.min_retained_offset = 0;
             file.initial_min_retained_offset = 0;
+            file.origin_overrides = 0;
         }
         self.pop_leading_evicted_blocks();
+        if self.live_events == 0 {
+            self.ts_monotonic = true;
+            self.last_order_key = None;
+            self.postings.prune_all_before(self.next_block_seq as u32);
+        }
         evicted_events
     }
 
@@ -651,13 +737,14 @@ impl LogIndex {
         let mut elided_host_count = 0u64;
         let mut elided_service_count = 0u64;
         let block_file_id = self.blocks[bi].file_id;
+        let evicted_bseq = self.block_seq_base.saturating_add(bi as u64);
         {
             let block = &self.blocks[bi];
             for slot in 0..count {
                 if let Some(lv) = block.entries.level_at(slot) {
-                    let lv = lv as usize;
-                    if lv < self.level_counts.len() {
-                        self.level_counts[lv] = self.level_counts[lv].saturating_sub(1);
+                    let lv_idx = lv as usize;
+                    if lv_idx < self.level_counts.len() {
+                        self.level_counts[lv_idx] = self.level_counts[lv_idx].saturating_sub(1);
                     }
                 }
                 let flags = block.entries.flags_at(slot).unwrap_or(0);
@@ -723,6 +810,8 @@ impl LogIndex {
         }
         self.blocks[bi].clear_payload();
         self.live_events = self.live_events.saturating_sub(count as u32);
+        self.postings
+            .evict_block(evicted_bseq as u32, self.block_seq_base as u32);
         count
     }
 
@@ -783,7 +872,7 @@ impl LogIndex {
         level: Level,
         template_id: u32,
         flags: u8,
-    ) {
+    ) -> (u64, usize) {
         let offset = group.offset;
         let line = group.line;
         let need_new = match self.blocks.back() {
@@ -805,7 +894,9 @@ impl LogIndex {
                 .push_back(Block::new(file_id, offset, line, ts_ns));
             self.files[file_id as usize].block_seqs.push_back(bseq);
         }
+        let block_seq = self.next_block_seq.saturating_sub(1);
         let block = self.blocks.back_mut().expect("block");
+        let slot = block.entries.len();
         let span = group.span_lines.max(1);
         let packed = Packed {
             ts_delta_ns: ts_ns.saturating_sub(block.base_ts_ns),
@@ -819,6 +910,22 @@ impl LogIndex {
         };
         block.entries.push(packed);
         block.len = block.entries.len() as u16;
+        if ts_ns > 0 {
+            if block.min_ts_ns == 0 || ts_ns < block.min_ts_ns {
+                block.min_ts_ns = ts_ns;
+            }
+            if ts_ns > block.max_ts_ns {
+                block.max_ts_ns = ts_ns;
+            }
+            let band = match level {
+                Level::Warn => 1,
+                Level::Error | Level::Fatal => 2,
+                _ => 0,
+            };
+            block.timed_band_counts[band] = block.timed_band_counts[band].saturating_add(1);
+        } else {
+            block.all_have_ts = false;
+        }
         let end_off = offset.saturating_add(u64::from(group.len));
         if end_off > block.end_offset {
             block.end_offset = end_off;
@@ -827,13 +934,15 @@ impl LogIndex {
         if end_line > block.end_line {
             block.end_line = end_line;
         }
+        (block_seq, slot)
     }
 
     fn pack_facets_into_last_block(
         &mut self,
+        file_id: u32,
         facets: &[(String, FacetValue)],
         elided_flags: u8,
-    ) -> Vec<(u16, PackedVal)> {
+    ) -> Vec<(u16, PackedVal, Option<u16>, Option<FacetKeyVal>)> {
         let mut out = Vec::with_capacity(facets.len());
         for (k, v) in facets {
             if (elided_flags & FLAG_ELIDED_SOURCE != 0 && k == "source")
@@ -842,14 +951,25 @@ impl LogIndex {
             {
                 continue;
             }
+            if k == "source" {
+                self.files[file_id as usize].origin_overrides |= OVERRIDE_SOURCE;
+            } else if k == "host" {
+                self.files[file_id as usize].origin_overrides |= OVERRIDE_HOST;
+            } else if k == "service" {
+                self.files[file_id as usize].origin_overrides |= OVERRIDE_SERVICE;
+            }
             let Some(kid) = self.key_id(k) else {
                 continue;
             };
-            let pv = match v {
+            let is_corr = is_correlation_key(k);
+            let (pv, fkv) = match v {
                 FacetValue::Str(s) => {
-                    if !is_correlation_key(k) {
+                    if !is_corr {
                         if let Some(sid) = self.intern.intern_capped(s, MAX_GLOBAL_INTERN) {
-                            PackedVal::global_str(sid)
+                            (
+                                PackedVal::global_str(sid),
+                                Some(FacetKeyVal::GlobalStr(sid)),
+                            )
                         } else {
                             let lid = self
                                 .blocks
@@ -857,7 +977,7 @@ impl LogIndex {
                                 .expect("block")
                                 .facets
                                 .push_local_str(s);
-                            PackedVal::local_str(lid)
+                            (PackedVal::local_str(lid), None)
                         }
                     } else {
                         let lid = self
@@ -866,27 +986,33 @@ impl LogIndex {
                             .expect("block")
                             .facets
                             .push_local_str(s);
-                        PackedVal::local_str(lid)
+                        (PackedVal::local_str(lid), None)
                     }
                 }
-                FacetValue::Int(i) => match PackedVal::small_int(*i) {
-                    Some(pv) => pv,
-                    None => self
-                        .blocks
+                FacetValue::Int(i) => {
+                    let pv = match PackedVal::small_int(*i) {
+                        Some(pv) => pv,
+                        None => self
+                            .blocks
+                            .back_mut()
+                            .expect("block")
+                            .facets
+                            .push_wide_int(*i),
+                    };
+                    (pv, Some(FacetKeyVal::Int(*i)))
+                }
+                FacetValue::Float(f) => (
+                    self.blocks
                         .back_mut()
                         .expect("block")
                         .facets
-                        .push_wide_int(*i),
-                },
-                FacetValue::Float(f) => self
-                    .blocks
-                    .back_mut()
-                    .expect("block")
-                    .facets
-                    .push_wide_float(*f),
-                FacetValue::Bool(b) => PackedVal::bool_val(*b),
+                        .push_wide_float(*f),
+                    None,
+                ),
+                FacetValue::Bool(b) => (PackedVal::bool_val(*b), Some(FacetKeyVal::Bool(*b))),
             };
-            out.push((kid, pv));
+            let posting_kid = if is_corr { None } else { Some(kid) };
+            out.push((kid, pv, posting_kid, fkv));
         }
         out
     }
@@ -1237,6 +1363,407 @@ impl LogIndex {
     pub fn payload_bytes(&self) -> u64 {
         self.files.iter().map(|f| f.bytes.retained_bytes()).sum()
     }
+
+    // -----------------------------------------------------------------------
+    // R10 query-planner O(1) block & slot accessors
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    pub(crate) fn is_time_ordered(&self) -> bool {
+        self.ts_monotonic
+    }
+
+    #[inline]
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    #[inline]
+    pub(crate) fn block_seq_base_u32(&self) -> u32 {
+        self.block_seq_base as u32
+    }
+
+    pub(crate) fn min_block_idx_for_seq(&self, min_seq_exclusive: u64) -> usize {
+        if min_seq_exclusive == 0 {
+            return 0;
+        }
+        // Binary search for the first block whose `last_seq = first + len > min_seq_exclusive`.
+        let mut lo = 0usize;
+        let mut hi = self.blocks.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let last_seq = u64::from(self.block_first[mid]) + u64::from(self.blocks[mid].len);
+            if last_seq <= min_seq_exclusive {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    pub(crate) fn min_block_seq_for_seq(&self, min_seq_exclusive: u64) -> u32 {
+        let bi = self.min_block_idx_for_seq(min_seq_exclusive);
+        self.block_seq_base.saturating_add(bi as u64) as u32
+    }
+
+    #[inline]
+    pub(crate) fn block_meta_at(&self, bi: usize) -> BlockMeta {
+        let b = &self.blocks[bi];
+        let min_retained = self.files[b.file_id as usize].min_retained_offset;
+        BlockMeta {
+            bi,
+            first_id: self.block_first[bi],
+            full_mask: b.full_mask(),
+            evicted: b.evicted,
+            base_offset: b.base_offset,
+            min_retained_offset: min_retained,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn block_meta_by_seq(&self, bseq: u32) -> Option<BlockMeta> {
+        let bi = usize::try_from(u64::from(bseq).checked_sub(self.block_seq_base)?).ok()?;
+        if bi < self.blocks.len() {
+            Some(self.block_meta_at(bi))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn block_overlaps_time(&self, bi: usize, lo: Option<i64>, hi: Option<i64>) -> bool {
+        self.blocks[bi].overlaps_time(lo, hi)
+    }
+
+    #[inline]
+    pub(crate) fn block_contained_in_time(
+        &self,
+        bi: usize,
+        lo: Option<i64>,
+        hi: Option<i64>,
+    ) -> bool {
+        self.blocks[bi].contained_in_time(lo, hi)
+    }
+
+    #[inline]
+    pub(crate) fn key_id_of(&self, key: &str) -> Option<u16> {
+        self.key_ids.get(key).copied()
+    }
+
+    #[inline]
+    pub(crate) fn intern_get(&self, s: &str) -> Option<u32> {
+        self.intern.get(s)
+    }
+
+    /// Build a block bitmap covering all live blocks of files whose default origin
+    /// matches `(key, expected)` (`source`, `host`, or `service`), returning whether
+    /// any matching file has per-event overrides requiring residual verification.
+    pub(crate) fn origin_blocks_bitmap(
+        &self,
+        key: &str,
+        expected: &str,
+        min_block_seq: u32,
+    ) -> (BlockBitmap, bool) {
+        let override_bit = match key {
+            "source" => OVERRIDE_SOURCE,
+            "host" => OVERRIDE_HOST,
+            "service" => OVERRIDE_SERVICE,
+            _ => return (BlockBitmap::new(), false),
+        };
+        let mut out = BlockBitmap::new();
+        let mut any_override = false;
+        for file in &self.files {
+            let matches = match key {
+                "source" => file.origin.name == expected,
+                "host" => file.origin.host == expected,
+                "service" => !file.origin.service.is_empty() && file.origin.service == expected,
+                _ => false,
+            };
+            if !matches {
+                continue;
+            }
+            if file.origin_overrides & override_bit != 0 {
+                any_override = true;
+            }
+            for &bseq in &file.block_seqs {
+                let bseq32 = bseq as u32;
+                if bseq32 < min_block_seq {
+                    continue;
+                }
+                if let Some((_, block)) = self.block_by_seq(bseq) {
+                    if !block.evicted {
+                        out.push_block(bseq32, block.full_mask());
+                    }
+                }
+            }
+        }
+        (out, any_override)
+    }
+
+    pub(crate) fn any_file_has_origin_override(&self, key: &str) -> bool {
+        let bit = match key {
+            "source" => OVERRIDE_SOURCE,
+            "host" => OVERRIDE_HOST,
+            "service" => OVERRIDE_SERVICE,
+            _ => return false,
+        };
+        self.files.iter().any(|f| f.origin_overrides & bit != 0)
+    }
+
+    pub(crate) fn correlation_bitmap(&self, id: &str, min_block_seq: u32) -> BlockBitmap {
+        let mut bm = BlockBitmap::new();
+        for eid in self.correlation(id) {
+            if let Some((bi, slot)) = self.locate_raw(eid) {
+                let bseq = self.block_seq_base.saturating_add(bi as u64) as u32;
+                if bseq >= min_block_seq && !self.blocks[bi].evicted {
+                    bm.insert(bseq, slot);
+                }
+            }
+        }
+        bm
+    }
+
+    #[inline]
+    pub(crate) fn ts_at(&self, bi: usize, slot: usize) -> i64 {
+        let block = &self.blocks[bi];
+        block
+            .base_ts_ns
+            .saturating_add(block.entries.ts_delta_ns(slot).unwrap_or(0))
+    }
+
+    #[inline]
+    pub(crate) fn offset_at(&self, bi: usize, slot: usize) -> u64 {
+        let block = &self.blocks[bi];
+        block
+            .base_offset
+            .saturating_add(u64::from(block.entries.offset_delta(slot).unwrap_or(0)))
+    }
+
+    #[inline]
+    pub(crate) fn template_at(&self, bi: usize, slot: usize) -> u32 {
+        self.blocks[bi]
+            .entries
+            .get(slot)
+            .map(|u| u.template_id)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn facet_match_at(
+        &self,
+        bi: usize,
+        slot: usize,
+        key: &str,
+        kid: Option<u16>,
+        test: impl Fn(FacetRef<'_>) -> bool,
+    ) -> bool {
+        let block = &self.blocks[bi];
+        let flags = block.entries.flags_at(slot).unwrap_or(0);
+        if key == "source" && flags & FLAG_ELIDED_SOURCE != 0 {
+            return test(FacetRef::Str(
+                &self.files[block.file_id as usize].origin.name,
+            ));
+        }
+        if key == "host" && flags & FLAG_ELIDED_HOST != 0 {
+            return test(FacetRef::Str(
+                &self.files[block.file_id as usize].origin.host,
+            ));
+        }
+        if key == "service" && flags & FLAG_ELIDED_SERVICE != 0 {
+            return test(FacetRef::Str(
+                &self.files[block.file_id as usize].origin.service,
+            ));
+        }
+        let Some(kid) = kid else {
+            return false;
+        };
+        let ts = block
+            .base_ts_ns
+            .saturating_add(block.entries.ts_delta_ns(slot).unwrap_or(0));
+        let mut matched = false;
+        block.facets.visit_slot(slot, ts, |pair_kid, decoded| {
+            if !matched && pair_kid == kid && test(self.resolve_decoded_ref(block, decoded)) {
+                matched = true;
+            }
+        });
+        matched
+    }
+
+    pub(crate) fn raw_slice_at(&self, bi: usize, slot: usize) -> Option<Cow<'_, [u8]>> {
+        let block = &self.blocks[bi];
+        let u = block.entries.get(slot)?;
+        let file = self.files.get(block.file_id as usize)?;
+        let offset = block.base_offset.saturating_add(u64::from(u.offset_delta));
+        if offset < file.min_retained_offset {
+            return None;
+        }
+        let end = offset.saturating_add(u64::from(u.byte_len));
+        let got = file.bytes.slice_range(offset, end);
+        if got.is_empty() && u.byte_len > 0 {
+            None
+        } else {
+            Some(got)
+        }
+    }
+
+    /// Exact O(blocks) histogram over all live events using per-block time zone maps
+    /// and `timed_band_counts`, scanning individual slots only on bucket-straddling blocks.
+    pub(crate) fn histogram_all_blocks(&self, buckets: usize) -> BlockHistogram {
+        let mut tmin = 0i64;
+        let mut tmax = 0i64;
+        let mut has_timed = false;
+        for b in &self.blocks {
+            if b.evicted || b.max_ts_ns <= 0 {
+                continue;
+            }
+            let min_off = self.files[b.file_id as usize].min_retained_offset;
+            if b.base_offset >= min_off {
+                has_timed = true;
+                if tmin == 0 || b.min_ts_ns < tmin {
+                    tmin = b.min_ts_ns;
+                }
+                if b.max_ts_ns > tmax {
+                    tmax = b.max_ts_ns;
+                }
+            } else {
+                for slot in 0..b.entries.len() {
+                    if b.base_offset + u64::from(b.entries.offset_delta(slot).unwrap_or(0))
+                        < min_off
+                    {
+                        continue;
+                    }
+                    let ts = b
+                        .base_ts_ns
+                        .saturating_add(b.entries.ts_delta_ns(slot).unwrap_or(0));
+                    if ts > 0 {
+                        has_timed = true;
+                        if tmin == 0 || ts < tmin {
+                            tmin = ts;
+                        }
+                        if ts > tmax {
+                            tmax = ts;
+                        }
+                    }
+                }
+            }
+        }
+        if !has_timed || tmax <= tmin {
+            let warn = self.level_counts[Level::Warn as usize];
+            let error =
+                self.level_counts[Level::Error as usize] + self.level_counts[Level::Fatal as usize];
+            let info = self.level_counts[Level::Unknown as usize]
+                + self.level_counts[Level::Trace as usize]
+                + self.level_counts[Level::Debug as usize]
+                + self.level_counts[Level::Info as usize];
+            return BlockHistogram {
+                tmin_ns: (tmin > 0).then_some(tmin),
+                tmax_ns: (tmax > 0).then_some(tmax),
+                buckets: vec![BlockHistBucket {
+                    start_ns: tmin,
+                    end_ns: tmax,
+                    info,
+                    warn,
+                    error,
+                }],
+            };
+        }
+        let buckets = buckets.max(1);
+        let span = (tmax - tmin).max(1);
+        let mut rows: Vec<BlockHistBucket> = (0..buckets)
+            .map(|i| {
+                let a = tmin + span * i as i64 / buckets as i64;
+                let b = if i + 1 == buckets {
+                    tmax
+                } else {
+                    tmin + span * (i as i64 + 1) / buckets as i64
+                };
+                BlockHistBucket {
+                    start_ns: a,
+                    end_ns: b,
+                    info: 0,
+                    warn: 0,
+                    error: 0,
+                }
+            })
+            .collect();
+        let bucket_idx = |ts: i64| -> usize {
+            let idx = ((ts - tmin) as i128 * buckets as i128 / span as i128) as usize;
+            idx.min(buckets - 1)
+        };
+        for b in &self.blocks {
+            if b.evicted || b.max_ts_ns <= 0 {
+                continue;
+            }
+            let min_off = self.files[b.file_id as usize].min_retained_offset;
+            if b.base_offset >= min_off {
+                let i_min = bucket_idx(b.min_ts_ns);
+                let i_max = bucket_idx(b.max_ts_ns);
+                if i_min == i_max {
+                    rows[i_min].info += u64::from(b.timed_band_counts[0]);
+                    rows[i_min].warn += u64::from(b.timed_band_counts[1]);
+                    rows[i_min].error += u64::from(b.timed_band_counts[2]);
+                    continue;
+                }
+            }
+            for slot in 0..b.entries.len() {
+                if b.base_offset + u64::from(b.entries.offset_delta(slot).unwrap_or(0)) < min_off {
+                    continue;
+                }
+                let ts = b
+                    .base_ts_ns
+                    .saturating_add(b.entries.ts_delta_ns(slot).unwrap_or(0));
+                if ts <= 0 {
+                    continue;
+                }
+                let idx = bucket_idx(ts);
+                match level_from_u8(b.entries.level_at(slot).unwrap_or(0)) {
+                    Level::Warn => rows[idx].warn += 1,
+                    Level::Error | Level::Fatal => rows[idx].error += 1,
+                    _ => rows[idx].info += 1,
+                }
+            }
+        }
+        BlockHistogram {
+            tmin_ns: Some(tmin),
+            tmax_ns: Some(tmax),
+            buckets: rows,
+        }
+    }
+
+    pub(crate) fn order_key_of(&self, id: u32) -> (bool, i64, u32, u64) {
+        if let Some((bi, slot)) = self.locate_raw(id) {
+            let block = &self.blocks[bi];
+            let ts = self.ts_at(bi, slot);
+            let off = self.offset_at(bi, slot);
+            (ts <= 0, ts, block.file_id, off)
+        } else {
+            (true, 0, u32::MAX, u64::MAX)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BlockMeta {
+    pub bi: usize,
+    pub first_id: u32,
+    pub full_mask: u128,
+    pub evicted: bool,
+    pub base_offset: u64,
+    pub min_retained_offset: u64,
+}
+
+pub(crate) struct BlockHistBucket {
+    pub start_ns: i64,
+    pub end_ns: i64,
+    pub info: u64,
+    pub warn: u64,
+    pub error: u64,
+}
+
+pub(crate) struct BlockHistogram {
+    pub tmin_ns: Option<i64>,
+    pub tmax_ns: Option<i64>,
+    pub buckets: Vec<BlockHistBucket>,
 }
 
 impl Default for LogIndex {

@@ -7,6 +7,8 @@
 //! Relative durations (`since:1h`) are measured from the newest timestamp in the
 //! index, so historical files still match.
 
+pub mod plan;
+
 use crate::timeutil::parse_time_str;
 use crate::types::{Level, NumOp};
 use anyhow::{anyhow, Result};

@@ -9,9 +9,10 @@ use http_body_util::BodyExt;
 use logfog::contract::SummaryResponse;
 use logfog::engine::Engine;
 use logfog::session::SessionStore;
+use logfog::shared_engine;
 use logfog::web::{router, AppState};
 use serde_json::Value;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use tempfile::tempdir;
 use tokio::sync::broadcast;
 use tower::ServiceExt;
@@ -63,7 +64,7 @@ async fn heavy_hitter_ranks_first_in_api_facets_and_summary_json() {
     let session = SessionStore::open(&dir.path().join("session.sqlite")).unwrap();
     let (tx, _rx) = broadcast::channel(8);
     let state = AppState {
-        engine: Arc::new(RwLock::new(engine)),
+        engine: shared_engine(engine),
         session: Arc::new(session),
         tx,
         token: "test-token".into(),
@@ -163,7 +164,7 @@ async fn summary_facets_redacts_secrets_while_browser_api_stays_raw() {
     let session = SessionStore::open(&dir.path().join("session.sqlite")).unwrap();
     let (tx, _rx) = broadcast::channel(8);
     let app = router(AppState {
-        engine: Arc::new(RwLock::new(engine)),
+        engine: shared_engine(engine),
         session: Arc::new(session),
         tx,
         token: "test-token".into(),

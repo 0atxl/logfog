@@ -20,7 +20,7 @@ use rmcp::service::{ClientLifecycleMode, ClientServiceExt};
 use rmcp::transport::TokioChildProcess;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use tempfile::tempdir;
 use tokio::sync::broadcast;
 use tower::ServiceExt;
@@ -377,7 +377,7 @@ async fn browser_shows_raw_rows_while_copy_as_markdown_redacts() {
     let session = SessionStore::open(&dir.path().join("session.sqlite")).unwrap();
     let (tx, _rx) = broadcast::channel(16);
     let state = AppState {
-        engine: Arc::new(RwLock::new(engine)),
+        engine: logfog::shared_engine(engine),
         session: Arc::new(session),
         tx,
         token: "tok".into(),

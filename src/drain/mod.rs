@@ -65,16 +65,21 @@ impl Miner {
 
     pub fn observe(&mut self, message: &str, level: Level, ts_ns: i64) -> u32 {
         let tokens = tokenize(message);
+        self.observe_tokens(&tokens, level, ts_ns)
+    }
+
+    /// Observe pre-masked/tokenized message tokens (allowing regex masking outside locks).
+    pub fn observe_tokens(&mut self, tokens: &[String], level: Level, ts_ns: i64) -> u32 {
         let len = tokens.len();
-        if let Some(id) = self.find_match(len, &tokens) {
-            self.merge(id, &tokens, level, ts_ns);
+        if let Some(id) = self.find_match(len, tokens) {
+            self.merge(id, tokens, level, ts_ns);
             return id;
         }
         let id = self.clusters.len() as u32;
         self.clusters.push(Cluster {
             id,
             template: tokens.join(" "),
-            tokens: tokens.clone(),
+            tokens: tokens.to_vec(),
             count: 0,
             levels: [0; 7],
             first_ns: 0,
@@ -83,9 +88,9 @@ impl Miner {
             last_event: 0,
             buckets: Vec::new(),
         });
-        self.insert_tree(len, &tokens, id);
+        self.insert_tree(len, tokens, id);
         self.by_len_clusters.entry(len).or_default().push(id);
-        self.merge(id, &tokens, level, ts_ns);
+        self.merge(id, tokens, level, ts_ns);
         id
     }
 
@@ -328,7 +333,7 @@ pub fn mask_message(message: &str) -> String {
     s
 }
 
-fn tokenize(message: &str) -> Vec<String> {
+pub fn tokenize(message: &str) -> Vec<String> {
     let masked = mask_message(message);
     let tokens: Vec<String> = masked.split_whitespace().map(|t| t.to_string()).collect();
     if tokens.is_empty() {

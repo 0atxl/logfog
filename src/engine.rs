@@ -1,8 +1,8 @@
 //! The in-memory engine: files + sparse index + Drain miner.
 
 use crate::drain::{self, Miner};
-use crate::index::{FacetRef, FileBytes, IndexedFile, LogIndex, Record};
-use crate::parser;
+use crate::index::{FileBytes, IndexedFile, LogIndex, Record};
+use crate::parser::{self, ParsedEvent, RawGroup};
 use crate::query::{self, FieldOp, Pred, Query};
 use crate::timeutil::format_ns;
 use crate::types::{estimate_tokens, Level, Origin, SourceKind};
@@ -64,6 +64,7 @@ impl Engine {
             has_ansi,
             min_retained_offset: 0,
             initial_min_retained_offset: 0,
+            origin_overrides: 0,
             block_seqs: VecDeque::new(),
         });
         self.consume(id, false);
@@ -89,6 +90,7 @@ impl Engine {
             has_ansi: false,
             min_retained_offset: 0,
             initial_min_retained_offset: 0,
+            origin_overrides: 0,
             block_seqs: VecDeque::new(),
         })
     }
@@ -116,6 +118,7 @@ impl Engine {
             has_ansi: false,
             min_retained_offset: min_retained,
             initial_min_retained_offset: min_retained,
+            origin_overrides: 0,
             block_seqs: VecDeque::new(),
         });
         self.consume(id, false);
@@ -155,6 +158,7 @@ impl Engine {
             has_ansi,
             min_retained_offset: 0,
             initial_min_retained_offset: 0,
+            origin_overrides: 0,
             block_seqs: VecDeque::new(),
         });
         self.consume(id, false);
@@ -213,6 +217,121 @@ impl Engine {
             }
         }
         self.consume(file_id, streaming)
+    }
+
+    /// Pre-parse and Drain-tokenize a live chunk **without holding any lock** on `Engine`.
+    /// Call `append_prepared` under a brief write lock to commit the parsed batch.
+    pub fn prepare_lines(chunk: &[u8], origin: &Origin, streaming: bool) -> PreparedLines {
+        if chunk.is_empty() {
+            return PreparedLines {
+                events: Vec::new(),
+                consumed: 0,
+                newlines: 0,
+                has_ansi: false,
+            };
+        }
+        let has_ansi = chunk.contains(&0x1b);
+        let (groups, new_upto) = parser::extract_groups(chunk, 0, streaming);
+        let consumed = usize::try_from(new_upto).unwrap_or(0).min(chunk.len());
+        let tagged = memchr::memmem::find(chunk, b"@@@LOGFOG-STREAM ").is_some();
+        let mut scanned = 0usize;
+        let mut stream_now: Option<String> = None;
+        let mut events = Vec::with_capacity(groups.len());
+        let arrival_now = now_unix_ns();
+        for group in groups {
+            let mut parsed = parser::interpret(&group.first, &group.rest, origin);
+            if tagged {
+                let rel = usize::try_from(group.offset).unwrap_or(chunk.len());
+                note_stream(chunk, &mut scanned, rel, &mut stream_now);
+                if let Some(stream) = stream_now.clone() {
+                    parsed
+                        .facets
+                        .push(("stream".into(), crate::types::FacetValue::Str(stream)));
+                }
+            }
+            let fallback_ts = if parsed.ts_ns > 0 { 0 } else { arrival_now };
+            let event_ts = if parsed.ts_ns > 0 {
+                parsed.ts_ns
+            } else {
+                fallback_ts
+            };
+            let tokens = drain::tokenize(&parsed.message);
+            events.push(PreparedEvent {
+                group,
+                parsed,
+                tokens,
+                fallback_ts,
+                event_ts,
+            });
+        }
+        let newlines = chunk[..consumed].iter().filter(|b| **b == b'\n').count() as u32;
+        PreparedLines {
+            events,
+            consumed,
+            newlines,
+            has_ansi,
+        }
+    }
+
+    /// Commit a pre-parsed chunk under a brief write lock. Falls back to `append_bytes`
+    /// if the file had an unindexed held tail (e.g. an open stack frame from an earlier batch).
+    pub fn append_prepared(
+        &mut self,
+        file_id: u32,
+        raw_chunk: &[u8],
+        prepared: PreparedLines,
+        streaming: bool,
+    ) -> Vec<u32> {
+        if raw_chunk.is_empty() {
+            return if streaming {
+                Vec::new()
+            } else {
+                self.consume(file_id, false)
+            };
+        }
+        let file = self.index.file(file_id);
+        let base_offset = file.bytes.byte_len();
+        let clean_tail = file.indexed_upto == base_offset;
+        if !clean_tail {
+            return self.append_bytes(file_id, raw_chunk, streaming);
+        }
+        if prepared.has_ansi {
+            self.index.file_mut(file_id).has_ansi = true;
+        }
+        if !self.index.file_mut(file_id).bytes.extend_buf(raw_chunk) {
+            return Vec::new();
+        }
+        let min_off = self.index.file(file_id).bytes.min_retained_offset();
+        if min_off > self.index.file(file_id).min_retained_offset {
+            self.index.evict_file_before(file_id, min_off);
+            if min_off > self.index.file(file_id).indexed_upto {
+                self.index.note_evicted_gap();
+            }
+        }
+        let before = self.index.event_count();
+        let next_line_start = self.index.file(file_id).next_line.max(1);
+        let base_line = next_line_start.saturating_sub(1);
+        for mut ev in prepared.events {
+            ev.group.offset = ev.group.offset.saturating_add(base_offset);
+            ev.group.line = ev.group.line.saturating_add(base_line);
+            let tid = self
+                .drain
+                .observe_tokens(&ev.tokens, ev.parsed.level, ev.event_ts);
+            let eid = self
+                .index
+                .append(file_id, &ev.group, &ev.parsed, tid, ev.fallback_ts);
+            self.drain.note_event(tid, eid);
+        }
+        let new_pos = base_offset.saturating_add(prepared.consumed as u64);
+        let new_line = next_line_start.saturating_add(prepared.newlines);
+        self.index.set_indexed(file_id, new_pos, new_line);
+        let total = self.index.file(file_id).bytes.byte_len();
+        if streaming && new_pos < total {
+            self.hold_since.entry(file_id).or_insert_with(Instant::now);
+        } else {
+            self.hold_since.remove(&file_id);
+        }
+        (before..self.index.event_count()).collect()
     }
 
     /// Re-read a followed file or attached rolling spool session.
@@ -494,125 +613,21 @@ impl Engine {
         to_ns: Option<i64>,
         min_seq_exclusive: u64,
     ) -> Vec<u32> {
-        let mut out = Vec::new();
-        for id in self.index.live_ids_after(min_seq_exclusive) {
-            if self.matches(id, q, from_ns, to_ns) {
-                out.push(id);
-            }
-        }
-        out.sort_by(|&a, &b| self.cmp_time(a, b));
-        out
+        query::plan::search_since(&self.index, q, from_ns, to_ns, min_seq_exclusive)
     }
 
-    fn matches(&self, id: u32, q: &Query, from_ns: Option<i64>, to_ns: Option<i64>) -> bool {
-        let Some(rec) = self.index.record(id) else {
-            return false;
-        };
-        if let Some(from) = from_ns {
-            if rec.ts_ns <= 0 || rec.ts_ns < from {
-                return false;
-            }
-        }
-        if let Some(to) = to_ns {
-            if rec.ts_ns <= 0 || rec.ts_ns > to {
-                return false;
-            }
-        }
-        for pred in &q.preds {
-            if !self.pred_ok(id, &rec, pred) {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn pred_ok(&self, id: u32, rec: &Record, pred: &Pred) -> bool {
-        match pred {
-            Pred::Level { cmp, level, neg } => {
-                let ok = level_cmp(rec.level, *cmp, *level);
-                if *neg {
-                    !ok
-                } else {
-                    ok
-                }
-            }
-            Pred::Field { key, op, neg } => {
-                let ok = self.index.facet_match_ref(id, key, |v| field_ok_ref(v, op));
-                if *neg {
-                    !ok
-                } else {
-                    ok
-                }
-            }
-            Pred::Text { needle, neg } => {
-                let ok = self.text_contains(id, needle);
-                if *neg {
-                    !ok
-                } else {
-                    ok
-                }
-            }
-            Pred::Regex { re, neg } => {
-                let ok = self.text_regex(id, re);
-                if *neg {
-                    !ok
-                } else {
-                    ok
-                }
-            }
-            Pred::Template { id: tid, neg } => {
-                let ok = rec.template_id == *tid;
-                if *neg {
-                    !ok
-                } else {
-                    ok
-                }
-            }
-            Pred::TimeGte(ns) => rec.ts_ns > 0 && rec.ts_ns >= *ns,
-            Pred::TimeLte(ns) => rec.ts_ns > 0 && rec.ts_ns <= *ns,
-        }
-    }
-
-    fn text_contains(&self, id: u32, needle: &str) -> bool {
-        let Some(text) = self.event_text(id) else {
-            return false;
-        };
-        contains_ignore_ascii(text.as_ref(), needle)
-    }
-
-    fn text_regex(&self, id: u32, re: &regex::Regex) -> bool {
-        let Some(text) = self.event_text(id) else {
-            return false;
-        };
-        re.is_match(text.as_ref())
-    }
-
-    fn event_text(&self, id: u32) -> Option<String> {
-        let raw = self.index.raw_slice(id)?;
-        let text = String::from_utf8_lossy(&raw);
-        if raw.contains(&0x1b) {
-            Some(parser::strip_ansi(&text))
-        } else {
-            Some(text.into_owned())
-        }
+    pub fn search_unsorted_since(
+        &self,
+        q: &Query,
+        from_ns: Option<i64>,
+        to_ns: Option<i64>,
+        min_seq_exclusive: u64,
+    ) -> Vec<u32> {
+        query::plan::search_unsorted_since(&self.index, q, from_ns, to_ns, min_seq_exclusive)
     }
 
     fn cmp_time(&self, a: u32, b: u32) -> Ordering {
-        let ra = self.index.record(a);
-        let rb = self.index.record(b);
-        match (ra, rb) {
-            (Some(a), Some(b)) => match (a.ts_ns > 0, b.ts_ns > 0) {
-                (true, true) => a
-                    .ts_ns
-                    .cmp(&b.ts_ns)
-                    .then(a.file_id.cmp(&b.file_id))
-                    .then(a.offset.cmp(&b.offset)),
-                (true, false) => Ordering::Less,
-                (false, true) => Ordering::Greater,
-                (false, false) => a.file_id.cmp(&b.file_id).then(a.offset.cmp(&b.offset)),
-            },
-            _ => Ordering::Equal,
-        }
+        self.index.order_key_of(a).cmp(&self.index.order_key_of(b))
     }
 
     pub fn preview(&self, id: u32) -> Option<EventPreview> {
@@ -695,7 +710,7 @@ impl Engine {
             Some(query::parse(q, self.index.max_ts)?)
         };
         let ids = if let Some(q) = query.as_ref() {
-            self.search_since(q, None, None, cursor.min_seq_exclusive)
+            self.search_unsorted_since(q, None, None, cursor.min_seq_exclusive)
         } else {
             self.index.live_ids_after(cursor.min_seq_exclusive)
         };
@@ -836,7 +851,7 @@ impl Engine {
             self.index.live_ids_after(cursor.min_seq_exclusive)
         } else {
             let parsed = query::parse(q, self.index.max_ts)?;
-            self.search_since(&parsed, None, None, cursor.min_seq_exclusive)
+            self.search_unsorted_since(&parsed, None, None, cursor.min_seq_exclusive)
         };
         let mut acc: HashMap<u32, PatAcc> = HashMap::new();
         for id in ids {
@@ -1001,12 +1016,28 @@ impl Engine {
     }
 
     pub fn histogram(&self, q: &str, buckets: usize) -> Result<Histogram> {
-        let ids = if q.trim().is_empty() {
-            self.index.live_ids()
-        } else {
-            self.query(q)?
-        };
-        Ok(self.histogram_ids(&ids, buckets.max(1)))
+        let buckets = buckets.max(1);
+        if q.trim().is_empty() {
+            let bh = self.index.histogram_all_blocks(buckets);
+            return Ok(Histogram {
+                tmin_ns: bh.tmin_ns,
+                tmax_ns: bh.tmax_ns,
+                buckets: bh
+                    .buckets
+                    .into_iter()
+                    .map(|b| HistBucket {
+                        start_ns: b.start_ns,
+                        end_ns: b.end_ns,
+                        info: b.info,
+                        warn: b.warn,
+                        error: b.error,
+                    })
+                    .collect(),
+            });
+        }
+        let parsed = query::parse(q, self.index.max_ts)?;
+        let ids = self.search_unsorted_since(&parsed, None, None, 0);
+        Ok(self.histogram_ids(&ids, buckets))
     }
 
     pub fn histogram_ids(&self, ids: &[u32], buckets: usize) -> Histogram {
@@ -1185,7 +1216,7 @@ impl Engine {
             self.index.live_ids_after(cursor.min_seq_exclusive)
         } else {
             let parsed = query::parse(q, self.index.max_ts)?;
-            self.search_since(&parsed, None, None, cursor.min_seq_exclusive)
+            self.search_unsorted_since(&parsed, None, None, cursor.min_seq_exclusive)
         };
         Ok(self.facets_for_ids(&ids, limit))
     }
@@ -1233,22 +1264,27 @@ fn facet_rank(name: &str) -> u8 {
     }
 }
 
-fn field_ok_ref(v: FacetRef<'_>, op: &FieldOp) -> bool {
-    match op {
-        FieldOp::Eq(expected) => v.eq_token(expected),
-        FieldOp::Num(nop, rhs) => v.as_f64().is_some_and(|n| nop.test(n, *rhs)),
-        FieldOp::Range(lo, hi) => v.as_f64().is_some_and(|n| n >= *lo && n <= *hi),
-    }
+fn now_unix_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
 }
 
-fn level_cmp(actual: Level, cmp: query::Cmp, expected: Level) -> bool {
-    match cmp {
-        query::Cmp::Eq => actual == expected,
-        query::Cmp::Gt => actual != Level::Unknown && actual.rank() > expected.rank(),
-        query::Cmp::Gte => actual != Level::Unknown && actual.rank() >= expected.rank(),
-        query::Cmp::Lt => actual != Level::Unknown && actual.rank() < expected.rank(),
-        query::Cmp::Lte => actual != Level::Unknown && actual.rank() <= expected.rank(),
-    }
+struct PreparedEvent {
+    group: RawGroup,
+    parsed: ParsedEvent,
+    tokens: Vec<String>,
+    fallback_ts: i64,
+    event_ts: i64,
+}
+
+/// Pre-parsed and Drain-tokenized batch prepared outside `Engine`'s write lock.
+pub struct PreparedLines {
+    events: Vec<PreparedEvent>,
+    consumed: usize,
+    newlines: u32,
+    has_ansi: bool,
 }
 
 fn resident_rss() -> u64 {
@@ -1276,24 +1312,6 @@ fn note_stream(suffix: &[u8], scanned: &mut usize, rel: usize, current: &mut Opt
         }
     }
     *scanned = end;
-}
-
-fn contains_ignore_ascii(hay: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    let h = hay.as_bytes();
-    let n = needle.as_bytes();
-    if n.len() > h.len() {
-        return false;
-    }
-    let last = h.len() - n.len();
-    for i in 0..=last {
-        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
-            return true;
-        }
-    }
-    false
 }
 
 fn insert_pat_bucket(buckets: &mut Vec<i64>, counts: &mut Vec<u32>, bucket: i64) {

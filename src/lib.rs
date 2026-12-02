@@ -27,3 +27,11 @@ pub mod web;
 
 pub use engine::Engine;
 pub use types::{FacetValue, Level, Origin, SourceKind};
+
+/// Thread-safe shared engine backed by a writer-fair `parking_lot::RwLock`.
+pub type SharedEngine = std::sync::Arc<parking_lot::RwLock<Engine>>;
+
+/// Wrap an `Engine` in a `SharedEngine`.
+pub fn shared_engine(engine: Engine) -> SharedEngine {
+    std::sync::Arc::new(parking_lot::RwLock::new(engine))
+}

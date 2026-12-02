@@ -4,10 +4,11 @@ use http_body_util::BodyExt;
 use logfog::engine::Engine;
 use logfog::mcp;
 use logfog::session::SessionStore;
+use logfog::shared_engine;
 use logfog::types::estimate_tokens;
 use logfog::web::{router, AppState};
 use serde_json::{json, Value};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use tempfile::tempdir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::broadcast;
@@ -27,7 +28,7 @@ fn app() -> (tempfile::TempDir, axum::Router) {
     session.set_meta("fixture", "query.log").unwrap();
     let (tx, _rx) = broadcast::channel(16);
     let state = AppState {
-        engine: Arc::new(RwLock::new(engine)),
+        engine: shared_engine(engine),
         session: Arc::new(session),
         tx,
         token: "test-token".into(),
@@ -211,7 +212,7 @@ async fn send_recv(
 async fn mcp_modern_2026_07_28_round_trip() {
     let mut engine = Engine::new();
     engine.ingest_path(&fixture("query.log"), false).unwrap();
-    let shared = Arc::new(RwLock::new(engine));
+    let shared = shared_engine(engine);
 
     let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
     let (server_tx, client_rx) = tokio::io::duplex(64 * 1024);

@@ -32,6 +32,7 @@ humantime = "2"
 memchr = "2"
 memmap2 = "0.9"
 notify = "6"
+parking_lot = "0.12"
 regex = "1"
 rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

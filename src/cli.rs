@@ -276,7 +276,7 @@ fn cmd_setup(args: SetupArgs) -> Result<()> {
 fn cmd_mcp(common: Common) -> Result<()> {
     let redact = crate::redact::redaction_enabled(common.no_redact);
     let (engine, attached) = load_common_with_attach(&common, false, true)?;
-    let engine = std::sync::Arc::new(std::sync::RwLock::new(engine));
+    let engine = crate::shared_engine(engine);
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         let poller = attached.map(|file_id| {
@@ -287,7 +287,7 @@ fn cmd_mcp(common: Common) -> Result<()> {
                     ticker.tick().await;
                     let shared = shared.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        let mut guard = shared.write().unwrap_or_else(|err| err.into_inner());
+                        let mut guard = shared.write();
                         let _ = guard.poll_file(file_id);
                     })
                     .await;

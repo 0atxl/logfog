@@ -1,10 +1,16 @@
 //! Loopback browser explorer. Binds to 127.0.0.1 only.
+//!
+//! All engine queries and SQLite session operations run inside
+//! `tokio::task::spawn_blocking` against a writer-fair `SharedEngine`
+//! (`Arc<parking_lot::RwLock<Engine>>`), keeping the async runtime non-blocking
+//! and avoiding writer starvation under concurrent query load.
 
 use crate::contract::{self, BudgetMode, MarkdownOpts};
 use crate::engine::{Engine, PageQuery};
 use crate::follow;
 use crate::session::SessionStore;
 use crate::sources;
+use crate::{shared_engine, SharedEngine};
 use anyhow::Result;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, Request, StatusCode};
@@ -19,7 +25,7 @@ use serde_json::json;
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 
@@ -29,7 +35,7 @@ struct Asset;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub engine: Arc<RwLock<Engine>>,
+    pub engine: SharedEngine,
     pub session: Arc<SessionStore>,
     pub tx: broadcast::Sender<String>,
     pub token: String,
@@ -74,7 +80,7 @@ pub fn router(state: AppState) -> Router {
 
 pub async fn serve(engine: Engine, opts: ServeOpts) -> Result<()> {
     let (tx, _rx) = broadcast::channel(1024);
-    let engine = Arc::new(RwLock::new(engine));
+    let engine = shared_engine(engine);
     for path in opts.follow_files {
         tokio::spawn(follow::follow_path(engine.clone(), path, tx.clone()));
     }
@@ -215,24 +221,30 @@ struct QArgs {
 }
 
 async fn markdown(State(st): State<AppState>, Query(args): Query<QArgs>) -> Response {
-    let id = match args.id {
-        Some(id) => id,
-        None => return bad(anyhow::anyhow!("id is required")),
+    let Some(id) = args.id else {
+        return bad(anyhow::anyhow!("id is required"));
     };
-    let eng = st.engine.read().unwrap_or_else(|err| err.into_inner());
-    match contract::build_markdown(
-        &eng,
-        MarkdownOpts {
-            id: Some(id),
-            file_id: None,
-            offset: None,
-            line: None,
-            lines: args.n.unwrap_or(20),
-            budget: None,
-            mode: BudgetMode::Text,
-            redact: st.redact_markdown,
-        },
-    ) {
+    let engine = st.engine.clone();
+    let lines = args.n.unwrap_or(20);
+    let redact = st.redact_markdown;
+    match run_blocking(move || {
+        let eng = engine.read();
+        contract::build_markdown(
+            &eng,
+            MarkdownOpts {
+                id: Some(id),
+                file_id: None,
+                offset: None,
+                line: None,
+                lines,
+                budget: None,
+                mode: BudgetMode::Text,
+                redact,
+            },
+        )
+    })
+    .await
+    {
         Ok(out) => (
             [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
             out.text,
@@ -243,73 +255,122 @@ async fn markdown(State(st): State<AppState>, Query(args): Query<QArgs>) -> Resp
 }
 
 async fn summary(State(st): State<AppState>, Query(args): Query<QArgs>) -> Response {
-    let eng = st.engine.read().unwrap_or_else(|e| e.into_inner());
-    match eng.summary(&args.q) {
+    let engine = st.engine.clone();
+    let q = args.q;
+    match run_blocking(move || {
+        let eng = engine.read();
+        eng.summary(&q)
+    })
+    .await
+    {
         Ok(summary) => Json(summary).into_response(),
         Err(err) => bad(err),
     }
 }
 
 async fn query_events(State(st): State<AppState>, Query(args): Query<QArgs>) -> Response {
-    let eng = st.engine.read().unwrap_or_else(|e| e.into_inner());
-    match eng.query_page(PageQuery {
-        query: &args.q,
-        from_ns: args.from_ns,
-        to_ns: args.to_ns,
-        after: None,
-        offset: args.offset.unwrap_or(0),
-        limit: args.limit.unwrap_or(200).min(5_000),
-        token_budget: None,
-        dedup: false,
-        newest_first: false,
-    }) {
+    let engine = st.engine.clone();
+    let q = args.q;
+    let from_ns = args.from_ns;
+    let to_ns = args.to_ns;
+    let offset = args.offset.unwrap_or(0);
+    let limit = args.limit.unwrap_or(200).min(5_000);
+    match run_blocking(move || {
+        let eng = engine.read();
+        eng.query_page(PageQuery {
+            query: &q,
+            from_ns,
+            to_ns,
+            after: None,
+            offset,
+            limit,
+            token_budget: None,
+            dedup: false,
+            newest_first: false,
+        })
+    })
+    .await
+    {
         Ok(page) => Json(page).into_response(),
         Err(err) => bad(err),
     }
 }
 
 async fn patterns(State(st): State<AppState>, Query(args): Query<QArgs>) -> Response {
-    let eng = st.engine.read().unwrap_or_else(|e| e.into_inner());
-    match eng.patterns(&args.q, args.sort.as_deref().unwrap_or("count")) {
+    let engine = st.engine.clone();
+    let q = args.q;
+    let sort = args.sort.unwrap_or_else(|| "count".into());
+    match run_blocking(move || {
+        let eng = engine.read();
+        eng.patterns(&q, &sort)
+    })
+    .await
+    {
         Ok(rows) => Json(json!({ "patterns": rows })).into_response(),
         Err(err) => bad(err),
     }
 }
 
 async fn facets(State(st): State<AppState>, Query(args): Query<QArgs>) -> Response {
-    let eng = st.engine.read().unwrap_or_else(|e| e.into_inner());
-    match eng.facets_for(&args.q, 12) {
+    let engine = st.engine.clone();
+    let q = args.q;
+    match run_blocking(move || {
+        let eng = engine.read();
+        eng.facets_for(&q, 12)
+    })
+    .await
+    {
         Ok(facets) => Json(json!({ "facets": facets })).into_response(),
         Err(err) => bad(err),
     }
 }
 
 async fn histogram(State(st): State<AppState>, Query(args): Query<QArgs>) -> Response {
-    let eng = st.engine.read().unwrap_or_else(|e| e.into_inner());
-    match eng.histogram(&args.q, args.buckets.unwrap_or(48)) {
+    let engine = st.engine.clone();
+    let q = args.q;
+    let buckets = args.buckets.unwrap_or(48);
+    match run_blocking(move || {
+        let eng = engine.read();
+        eng.histogram(&q, buckets)
+    })
+    .await
+    {
         Ok(hist) => Json(hist).into_response(),
         Err(err) => bad(err),
     }
 }
 
 async fn context(State(st): State<AppState>, Query(args): Query<QArgs>) -> Response {
-    let eng = st.engine.read().unwrap_or_else(|e| e.into_inner());
-    match eng.context(
-        args.id,
-        args.file_id,
-        args.offset_bytes.or(args.offset.map(|n| n as u64)),
-        args.line,
-        args.n.unwrap_or(20),
-    ) {
+    let engine = st.engine.clone();
+    let id = args.id;
+    let file_id = args.file_id;
+    let offset = args.offset_bytes.or(args.offset.map(|n| n as u64));
+    let line = args.line;
+    let n = args.n.unwrap_or(20);
+    match run_blocking(move || {
+        let eng = engine.read();
+        eng.context(id, file_id, offset, line, n)
+    })
+    .await
+    {
         Ok(ctx) => Json(ctx).into_response(),
         Err(err) => bad(err),
     }
 }
 
 async fn trace(State(st): State<AppState>, Query(args): Query<TraceArgs>) -> Response {
-    let eng = st.engine.read().unwrap_or_else(|e| e.into_inner());
-    let events = eng.trace(&args.id);
-    Json(json!({ "id": args.id, "events": events })).into_response()
+    let engine = st.engine.clone();
+    let id = args.id;
+    let id_out = id.clone();
+    match run_blocking(move || {
+        let eng = engine.read();
+        Ok(eng.trace(&id))
+    })
+    .await
+    {
+        Ok(events) => Json(json!({ "id": id_out, "events": events })).into_response(),
+        Err(err) => bad(err),
+    }
 }
 
 #[derive(Deserialize)]
@@ -340,21 +401,24 @@ struct BookmarkIn {
 }
 
 async fn list_bookmarks(State(st): State<AppState>) -> Response {
-    match st.session.list_bookmarks() {
+    let session = st.session.clone();
+    match run_blocking(move || session.list_bookmarks()).await {
         Ok(rows) => Json(rows).into_response(),
         Err(err) => bad(err),
     }
 }
 
 async fn add_bookmark(State(st): State<AppState>, Json(body): Json<BookmarkIn>) -> Response {
-    match st.session.add_bookmark(&body.label, &body.query) {
+    let session = st.session.clone();
+    match run_blocking(move || session.add_bookmark(&body.label, &body.query)).await {
         Ok(row) => (StatusCode::CREATED, Json(row)).into_response(),
         Err(err) => bad(err),
     }
 }
 
 async fn delete_bookmark(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    match st.session.delete_bookmark(id) {
+    let session = st.session.clone();
+    match run_blocking(move || session.delete_bookmark(id)).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(err) => bad(err),
     }
@@ -367,17 +431,29 @@ struct ViewIn {
 }
 
 async fn list_views(State(st): State<AppState>) -> Response {
-    match st.session.list_views() {
+    let session = st.session.clone();
+    match run_blocking(move || session.list_views()).await {
         Ok(rows) => Json(rows).into_response(),
         Err(err) => bad(err),
     }
 }
 
 async fn add_view(State(st): State<AppState>, Json(body): Json<ViewIn>) -> Response {
-    match st.session.add_view(&body.name, &body.query) {
+    let session = st.session.clone();
+    match run_blocking(move || session.add_view(&body.name, &body.query)).await {
         Ok(row) => (StatusCode::CREATED, Json(row)).into_response(),
         Err(err) => bad(err),
     }
+}
+
+async fn run_blocking<T, F>(f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|err| anyhow::anyhow!("worker failed: {err}"))?
 }
 
 fn bad(err: anyhow::Error) -> Response {
