@@ -1,16 +1,23 @@
-//! Sparse block-offset index with per-block facet storage and rolling eviction.
+//! Sparse block-offset index with compact per-block facet storage and rolling eviction.
 //!
-//! Each event is a 32-byte packed record inside a block of up to 128 events:
-//! `(timestamp delta, file-relative offset, length, line, template id, level)`.
-//! Raw payloads are never copied. Facets and high-cardinality strings live on
-//! their owning `Block`, so evicting old rolling-spool segments frees blocks,
-//! facets, local strings, and correlation entries in bounded RAM while keeping
-//! monotonic event IDs so evicted lookups report a clear `"evicted"` error.
+//! Open blocks store 32-byte `Packed` records. When a block reaches `BLOCK_LINES`
+//! (128 events), it seals into 16-byte lossless `Packed16` records (falling back
+//! to 32-byte `Wide` boxed slices if any delta or length overflows), compacts
+//! facet values into 4-byte tagged `PackedVal`s with `u8` key IDs and a flat
+//! per-block string arena, and elides default origin facets (`source`, `host`,
+//! `service`) using per-event flag bits. Raw payloads are never copied.
 
+mod compact;
+
+use crate::index::compact::{
+    hash_str64, BlockEntries, CorrelationMap, DecodedVal, FacetStorage, Packed, PackedVal,
+    FLAG_ELIDED_HOST, FLAG_ELIDED_SERVICE, FLAG_ELIDED_SOURCE, FLAG_TIME_PARSED,
+};
 use crate::parser::{ParsedEvent, RawGroup};
 use crate::spool::{RollingSpoolReader, RollingSpoolWriter};
 use crate::types::{is_correlation_key, FacetValue, Level};
 use memmap2::Mmap;
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
@@ -18,34 +25,10 @@ pub const BLOCK_LINES: usize = 128;
 const MAX_GLOBAL_INTERN: usize = 16_384;
 const MAX_FACET_KEYS: usize = (u16::MAX as usize) - 1;
 
-/// On-disk-equivalent size of one sparse index record.
+/// On-disk-equivalent size of one wide sparse index record (32 bytes; sealed full
+/// blocks compact to 16 bytes when lossless deltas fit).
 pub fn sparse_record_size() -> usize {
     std::mem::size_of::<Packed>()
-}
-
-const _: () = assert!(std::mem::size_of::<Packed>() == 32);
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Packed {
-    ts_delta_ns: i64,
-    offset_delta: u32,
-    byte_len: u32,
-    line_delta: u32,
-    template_id: u32,
-    span_lines: u16,
-    level: u8,
-    /// Bit 0 set when `ts` came from the log line rather than ingest time.
-    flags: u8,
-}
-
-#[derive(Clone, Copy)]
-enum PackedVal {
-    GlobalStr(u32),
-    LocalStr(u32),
-    Int(i64),
-    Float(u64),
-    Bool(bool),
 }
 
 /// Zero-allocation view of a stored facet value for query evaluation.
@@ -82,6 +65,15 @@ impl<'a> FacetRef<'a> {
             Self::Bool(b) => expected.eq_ignore_ascii_case(if b { "true" } else { "false" }),
         }
     }
+
+    pub fn to_owned_value(self) -> FacetValue {
+        match self {
+            Self::Str(s) => FacetValue::Str(s.to_string()),
+            Self::Int(n) => FacetValue::Int(n),
+            Self::Float(f) => FacetValue::Float(f),
+            Self::Bool(b) => FacetValue::Bool(b),
+        }
+    }
 }
 
 struct Block {
@@ -89,16 +81,12 @@ struct Block {
     base_offset: u64,
     end_offset: u64,
     base_line: u32,
+    end_line: u32,
     base_ts_ns: i64,
     len: u16,
     evicted: bool,
-    entries: Vec<Packed>,
-    facet_keys: Vec<u16>,
-    facet_vals: Vec<PackedVal>,
-    /// `facet_ranges[slot]..facet_ranges[slot + 1]` in `facet_keys`/`facet_vals`.
-    facet_ranges: Vec<u32>,
-    /// High-cardinality strings owned by this block and freed on eviction.
-    local_strings: Vec<String>,
+    entries: BlockEntries,
+    facets: FacetStorage,
 }
 
 impl Block {
@@ -108,44 +96,24 @@ impl Block {
             base_offset,
             end_offset: base_offset,
             base_line,
+            end_line: base_line,
             base_ts_ns,
             len: 0,
             evicted: false,
-            entries: Vec::with_capacity(BLOCK_LINES.min(32)),
-            facet_keys: Vec::new(),
-            facet_vals: Vec::new(),
-            facet_ranges: vec![0],
-            local_strings: Vec::new(),
+            entries: BlockEntries::new_open(BLOCK_LINES.min(32)),
+            facets: FacetStorage::new_open(),
         }
     }
 
-    fn push_facets(&mut self, pairs: &[(u16, PackedVal)]) {
-        for &(k, v) in pairs {
-            self.facet_keys.push(k);
-            self.facet_vals.push(v);
-        }
-        self.facet_ranges.push(self.facet_keys.len() as u32);
-    }
-
-    fn push_local_str(&mut self, s: &str) -> u32 {
-        let idx = self.local_strings.len() as u32;
-        self.local_strings.push(s.to_string());
-        idx
-    }
-
-    fn facet_range(&self, slot: usize) -> Option<(usize, usize)> {
-        let start = *self.facet_ranges.get(slot)? as usize;
-        let end = *self.facet_ranges.get(slot + 1)? as usize;
-        Some((start, end))
+    fn seal(&mut self) {
+        self.entries.seal();
+        self.facets.seal(self.base_ts_ns, &self.entries);
     }
 
     fn clear_payload(&mut self) {
         self.evicted = true;
-        self.entries = Vec::new();
-        self.facet_keys = Vec::new();
-        self.facet_vals = Vec::new();
-        self.facet_ranges = Vec::new();
-        self.local_strings = Vec::new();
+        self.entries.clear();
+        self.facets.clear();
     }
 }
 
@@ -184,16 +152,8 @@ impl Interner {
         }
     }
 
-    fn hash_str(s: &str) -> u64 {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        s.hash(&mut hasher);
-        hasher.finish()
-    }
-
     pub fn get(&self, s: &str) -> Option<u32> {
-        let hash = Self::hash_str(s);
+        let hash = hash_str64(s);
         let ids = self.buckets.get(&hash)?;
         ids.iter()
             .find(|&&id| self.values[id as usize] == s)
@@ -209,18 +169,25 @@ impl Interner {
     }
 
     pub fn intern(&mut self, s: &str) -> u32 {
-        let hash = Self::hash_str(s);
+        self.intern_capped(s, usize::MAX).expect("uncapped intern")
+    }
+
+    pub fn intern_capped(&mut self, s: &str, cap: usize) -> Option<u32> {
+        let hash = hash_str64(s);
         if let Some(ids) = self.buckets.get(&hash) {
             for &id in ids {
                 if self.values[id as usize] == s {
-                    return id;
+                    return Some(id);
                 }
             }
+        }
+        if self.values.len() >= cap {
+            return None;
         }
         let id = self.values.len() as u32;
         self.values.push(s.to_string());
         self.buckets.entry(hash).or_default().push(id);
-        id
+        Some(id)
     }
 
     pub fn resolve(&self, id: u32) -> &str {
@@ -299,17 +266,22 @@ impl FileBytes {
         self.byte_len() == 0
     }
 
-    pub fn read_range(&self, start: u64, end: u64) -> Vec<u8> {
+    /// Zero-copy slice borrow for `Map`/`Buf` sources; allocates only for on-disk rolling spools.
+    pub fn slice_range(&self, start: u64, end: u64) -> Cow<'_, [u8]> {
         let end = end.min(self.byte_len());
         if start >= end {
-            return Vec::new();
+            return Cow::Borrowed(&[]);
         }
         match self {
-            Self::Map(m) => m[start as usize..end as usize].to_vec(),
-            Self::Buf(b) => b[start as usize..end as usize].to_vec(),
-            Self::RollingWriter(w) => w.read_range(start, end),
-            Self::RollingReader(r) => r.read_range(start, end),
+            Self::Map(m) => Cow::Borrowed(&m[start as usize..end as usize]),
+            Self::Buf(b) => Cow::Borrowed(&b[start as usize..end as usize]),
+            Self::RollingWriter(w) => Cow::Owned(w.read_range(start, end)),
+            Self::RollingReader(r) => Cow::Owned(r.read_range(start, end)),
         }
+    }
+
+    pub fn read_range(&self, start: u64, end: u64) -> Vec<u8> {
+        self.slice_range(start, end).into_owned()
     }
 
     pub fn append(&mut self, extra: &[u8]) -> bool {
@@ -349,20 +321,24 @@ pub struct IndexedFile {
     /// Lowest logical offset when this file was first opened (non-zero if a rolling
     /// spool had already evicted segments before this process attached).
     pub initial_min_retained_offset: u64,
-    /// Live (non-evicted) event IDs belonging to this file in offset order.
-    pub events: VecDeque<u32>,
+    /// Monotonic block sequence IDs owned by this file in offset/line order.
+    pub block_seqs: VecDeque<u64>,
 }
 
 pub struct LogIndex {
     files: Vec<IndexedFile>,
     blocks: VecDeque<Block>,
     block_first: VecDeque<u32>,
+    /// Monotonic sequence ID of `blocks[0]` (incremented on leading block eviction).
+    block_seq_base: u64,
+    /// Next monotonic block sequence ID to assign.
+    next_block_seq: u64,
     intern: Interner,
     key_ids: HashMap<String, u16>,
     key_names: Vec<String>,
-    /// key id -> display value -> count. Capped per key.
+    /// key id -> display value -> count. Capped per key (replaced by Space-Saving in R9).
     facet_counts: HashMap<u16, HashMap<String, u64>>,
-    correlation: HashMap<String, Vec<u32>>,
+    correlation: CorrelationMap,
     pub level_counts: [u64; 7],
     pub min_ts: i64,
     pub max_ts: i64,
@@ -383,11 +359,13 @@ impl LogIndex {
             files: Vec::new(),
             blocks: VecDeque::new(),
             block_first: VecDeque::new(),
+            block_seq_base: 0,
+            next_block_seq: 0,
             intern: Interner::new(),
             key_ids: HashMap::new(),
             key_names: Vec::new(),
             facet_counts: HashMap::new(),
-            correlation: HashMap::new(),
+            correlation: CorrelationMap::new(),
             level_counts: [0; 7],
             min_ts: 0,
             max_ts: 0,
@@ -455,6 +433,37 @@ impl LogIndex {
         self.live_events == 0
     }
 
+    fn block_by_seq(&self, seq: u64) -> Option<(usize, &Block)> {
+        let bi = usize::try_from(seq.checked_sub(self.block_seq_base)?).ok()?;
+        self.blocks.get(bi).map(|b| (bi, b))
+    }
+
+    /// All currently live (non-evicted) event IDs belonging to one file.
+    pub fn file_event_ids(&self, file_id: u32) -> Vec<u32> {
+        let Some(file) = self.files.get(file_id as usize) else {
+            return Vec::new();
+        };
+        let min_off = file.min_retained_offset;
+        let mut out = Vec::new();
+        for &bseq in &file.block_seqs {
+            let Some((bi, block)) = self.block_by_seq(bseq) else {
+                continue;
+            };
+            if block.evicted {
+                continue;
+            }
+            let first = self.block_first[bi];
+            for slot in 0..block.entries.len() {
+                if let Some(off_delta) = block.entries.offset_delta(slot) {
+                    if block.base_offset + u64::from(off_delta) >= min_off {
+                        out.push(first + slot as u32);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// All currently live (non-evicted) event IDs in monotonic order.
     pub fn live_ids(&self) -> Vec<u32> {
         self.live_ids_after(0)
@@ -467,17 +476,24 @@ impl LogIndex {
             if block.evicted {
                 continue;
             }
-            let block_last_seq = u64::from(first).saturating_add(block.entries.len() as u64);
+            let n = block.entries.len();
+            let block_last_seq = u64::from(first).saturating_add(n as u64);
             if block_last_seq <= min_seq_exclusive {
                 continue;
             }
             let min_off = self.files[block.file_id as usize].min_retained_offset;
-            for (slot, p) in block.entries.iter().enumerate() {
+            let skip_off_check = block.base_offset >= min_off;
+            for slot in 0..n {
                 let id = first + slot as u32;
                 if u64::from(id) < min_seq_exclusive {
                     continue;
                 }
-                if block.base_offset + u64::from(p.offset_delta) >= min_off {
+                if skip_off_check
+                    || block
+                        .entries
+                        .offset_delta(slot)
+                        .is_some_and(|d| block.base_offset + u64::from(d) >= min_off)
+                {
                     out.push(id);
                 }
             }
@@ -497,10 +513,10 @@ impl LogIndex {
         if block.evicted {
             return true;
         }
-        let Some(p) = block.entries.get(slot) else {
+        let Some(off_delta) = block.entries.offset_delta(slot) else {
             return true;
         };
-        let offset = block.base_offset + u64::from(p.offset_delta);
+        let offset = block.base_offset + u64::from(off_delta);
         offset < self.files[block.file_id as usize].min_retained_offset
     }
 
@@ -520,14 +536,35 @@ impl LogIndex {
         };
         let level = parsed.level;
         let id = self.count;
-        self.push_packed(file_id, group, ts, level, template_id, parsed_ts > 0);
-        let pairs = self.pack_facets_into_last_block(&parsed.facets);
+
+        let elided_flags = {
+            let origin = &self.files[file_id as usize].origin;
+            let mut flags = 0u8;
+            for (k, v) in &parsed.facets {
+                if let FacetValue::Str(s) = v {
+                    if k == "source" && s == &origin.name {
+                        flags |= FLAG_ELIDED_SOURCE;
+                    } else if k == "host" && s == &origin.host {
+                        flags |= FLAG_ELIDED_HOST;
+                    } else if k == "service" && !origin.service.is_empty() && s == &origin.service {
+                        flags |= FLAG_ELIDED_SERVICE;
+                    }
+                }
+            }
+            flags
+        };
+
+        let flags = if parsed_ts > 0 { FLAG_TIME_PARSED } else { 0 } | elided_flags;
+        self.push_packed(file_id, group, ts, level, template_id, flags);
+        let pairs = self.pack_facets_into_last_block(&parsed.facets, elided_flags);
         self.observe_facets(id, &parsed.facets);
         if let Some(block) = self.blocks.back_mut() {
-            block.push_facets(&pairs);
+            block.facets.push_event_facets(&pairs);
+            if block.len as usize >= BLOCK_LINES {
+                block.seal();
+            }
         }
         let file = &mut self.files[file_id as usize];
-        file.events.push_back(id);
         if ts > 0 {
             file.last_ts_ns = ts;
         }
@@ -572,7 +609,7 @@ impl LogIndex {
         for bi in to_evict {
             evicted_events += self.evict_block_at(bi);
         }
-        self.prune_file_events_before(file_id, min_offset);
+        self.prune_file_blocks_before(file_id, min_offset);
         self.pop_leading_evicted_blocks();
         evicted_events
     }
@@ -591,7 +628,7 @@ impl LogIndex {
             evicted_events += self.evict_block_at(bi);
         }
         if let Some(file) = self.files.get_mut(file_id as usize) {
-            file.events.clear();
+            file.block_seqs.clear();
             file.min_retained_offset = 0;
             file.initial_min_retained_offset = 0;
         }
@@ -606,52 +643,69 @@ impl LogIndex {
         if count > 0 {
             self.evicted_max_seq = self.evicted_max_seq.max(u64::from(last_id));
         }
-        // Prune correlation entries owned by this block before freeing its facets/strings.
-        let mut corr_vals: Vec<String> = Vec::new();
+        let mut corr_hashes: Vec<u64> = Vec::new();
         {
             let block = &self.blocks[bi];
-            for p in &block.entries {
-                let lv = p.level as usize;
-                if lv < self.level_counts.len() {
-                    self.level_counts[lv] = self.level_counts[lv].saturating_sub(1);
-                }
-            }
-            for (&kid, &val) in block.facet_keys.iter().zip(block.facet_vals.iter()) {
-                if let Some(kname) = self.key_name(kid) {
-                    if is_correlation_key(kname) {
-                        let s = self.resolve_val_display(block, val);
-                        if !s.is_empty() && s != "null" {
-                            corr_vals.push(s);
-                        }
+            for slot in 0..count {
+                if let Some(lv) = block.entries.level_at(slot) {
+                    let lv = lv as usize;
+                    if lv < self.level_counts.len() {
+                        self.level_counts[lv] = self.level_counts[lv].saturating_sub(1);
                     }
                 }
             }
+            block
+                .facets
+                .visit_all_pairs(block.base_ts_ns, &block.entries, |kid, decoded| {
+                    if let Some(kname) = self.key_name(kid) {
+                        if is_correlation_key(kname) {
+                            let s = self.resolve_decoded_display(block, decoded);
+                            if !s.is_empty() && s != "null" {
+                                corr_hashes.push(hash_str64(&s));
+                            }
+                        }
+                    }
+                });
         }
-        for key in corr_vals {
-            if let Some(ids) = self.correlation.get_mut(&key) {
-                ids.retain(|&id| id < first_id || id >= last_id);
-                if ids.is_empty() {
-                    self.correlation.remove(&key);
-                }
-            }
+        for h in corr_hashes {
+            self.correlation.prune_hash_range(h, first_id, last_id);
         }
         self.blocks[bi].clear_payload();
         self.live_events = self.live_events.saturating_sub(count as u32);
         count
     }
 
-    fn prune_file_events_before(&mut self, file_id: u32, min_offset: u64) {
-        while let Some(&front_id) = self.files[file_id as usize].events.front() {
-            let drop_it = match self.record(front_id) {
+    fn prune_file_blocks_before(&mut self, file_id: u32, min_offset: u64) {
+        while let Some(&front_seq) = self.files[file_id as usize].block_seqs.front() {
+            let drop_block = match self.block_by_seq(front_seq) {
                 None => true,
-                Some(rec) => rec.offset.saturating_add(u64::from(rec.len)) <= min_offset,
+                Some((_, b)) => b.evicted || b.end_offset <= min_offset,
             };
-            if drop_it {
-                self.files[file_id as usize].events.pop_front();
-                self.evicted_max_seq = self.evicted_max_seq.max(u64::from(front_id) + 1);
-            } else {
-                break;
+            if drop_block {
+                self.files[file_id as usize].block_seqs.pop_front();
+                continue;
             }
+            // Account for any straddling events inside the front partial block whose bytes
+            // fell below `min_offset`.
+            if let Some((bi, block)) = self.block_by_seq(front_seq) {
+                let first = self.block_first[bi];
+                let mut max_evicted = self.evicted_max_seq;
+                for slot in 0..block.entries.len() {
+                    if let Some(u) = block.entries.get(slot) {
+                        let end = block
+                            .base_offset
+                            .saturating_add(u64::from(u.offset_delta))
+                            .saturating_add(u64::from(u.byte_len));
+                        if end <= min_offset {
+                            max_evicted = max_evicted.max(u64::from(first + slot as u32) + 1);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.evicted_max_seq = max_evicted;
+            }
+            break;
         }
     }
 
@@ -659,6 +713,7 @@ impl LogIndex {
         while self.blocks.front().is_some_and(|b| b.evicted) {
             self.blocks.pop_front();
             self.block_first.pop_front();
+            self.block_seq_base = self.block_seq_base.saturating_add(1);
         }
     }
 
@@ -676,7 +731,7 @@ impl LogIndex {
         ts_ns: i64,
         level: Level,
         template_id: u32,
-        parsed_time: bool,
+        flags: u8,
     ) {
         let offset = group.offset;
         let line = group.line;
@@ -692,20 +747,24 @@ impl LogIndex {
             }
         };
         if need_new {
+            let bseq = self.next_block_seq;
+            self.next_block_seq = self.next_block_seq.saturating_add(1);
             self.block_first.push_back(self.count);
             self.blocks
                 .push_back(Block::new(file_id, offset, line, ts_ns));
+            self.files[file_id as usize].block_seqs.push_back(bseq);
         }
         let block = self.blocks.back_mut().expect("block");
+        let span = group.span_lines.max(1);
         let packed = Packed {
             ts_delta_ns: ts_ns.saturating_sub(block.base_ts_ns),
             offset_delta: (offset - block.base_offset) as u32,
             byte_len: group.len,
             line_delta: line.saturating_sub(block.base_line),
             template_id,
-            span_lines: group.span_lines.max(1),
+            span_lines: span,
             level: level as u8,
-            flags: u8::from(parsed_time),
+            flags,
         };
         block.entries.push(packed);
         block.len = block.entries.len() as u16;
@@ -713,31 +772,68 @@ impl LogIndex {
         if end_off > block.end_offset {
             block.end_offset = end_off;
         }
+        let end_line = line.saturating_add(u32::from(span));
+        if end_line > block.end_line {
+            block.end_line = end_line;
+        }
     }
 
     fn pack_facets_into_last_block(
         &mut self,
         facets: &[(String, FacetValue)],
+        elided_flags: u8,
     ) -> Vec<(u16, PackedVal)> {
         let mut out = Vec::with_capacity(facets.len());
         for (k, v) in facets {
+            if (elided_flags & FLAG_ELIDED_SOURCE != 0 && k == "source")
+                || (elided_flags & FLAG_ELIDED_HOST != 0 && k == "host")
+                || (elided_flags & FLAG_ELIDED_SERVICE != 0 && k == "service")
+            {
+                continue;
+            }
             let Some(kid) = self.key_id(k) else {
                 continue;
             };
             let pv = match v {
                 FacetValue::Str(s) => {
-                    if !is_correlation_key(k)
-                        && (self.intern.get(s).is_some() || self.intern.len() < MAX_GLOBAL_INTERN)
-                    {
-                        PackedVal::GlobalStr(self.intern.intern(s))
+                    if !is_correlation_key(k) {
+                        if let Some(sid) = self.intern.intern_capped(s, MAX_GLOBAL_INTERN) {
+                            PackedVal::global_str(sid)
+                        } else {
+                            let lid = self
+                                .blocks
+                                .back_mut()
+                                .expect("block")
+                                .facets
+                                .push_local_str(s);
+                            PackedVal::local_str(lid)
+                        }
                     } else {
-                        let local_id = self.blocks.back_mut().expect("block").push_local_str(s);
-                        PackedVal::LocalStr(local_id)
+                        let lid = self
+                            .blocks
+                            .back_mut()
+                            .expect("block")
+                            .facets
+                            .push_local_str(s);
+                        PackedVal::local_str(lid)
                     }
                 }
-                FacetValue::Int(i) => PackedVal::Int(*i),
-                FacetValue::Float(f) => PackedVal::Float(f.to_bits()),
-                FacetValue::Bool(b) => PackedVal::Bool(*b),
+                FacetValue::Int(i) => match PackedVal::small_int(*i) {
+                    Some(pv) => pv,
+                    None => self
+                        .blocks
+                        .back_mut()
+                        .expect("block")
+                        .facets
+                        .push_wide_int(*i),
+                },
+                FacetValue::Float(f) => self
+                    .blocks
+                    .back_mut()
+                    .expect("block")
+                    .facets
+                    .push_wide_float(*f),
+                FacetValue::Bool(b) => PackedVal::bool_val(*b),
             };
             out.push((kid, pv));
         }
@@ -766,10 +862,10 @@ impl LogIndex {
             if is_correlation_key(k) {
                 let display = v.display();
                 if !display.is_empty() && display != "null" {
-                    self.correlation.entry(display).or_default().push(event_id);
+                    self.correlation.insert(&display, event_id);
                 }
             }
-            let Some(&kid) = self.key_ids.get(k) else {
+            let Some(kid) = self.key_id(k) else {
                 continue;
             };
             let display = v.display();
@@ -801,7 +897,7 @@ impl LogIndex {
             line: block.base_line + p.line_delta,
             span_lines: p.span_lines,
             ts_ns: block.base_ts_ns.saturating_add(p.ts_delta_ns),
-            time_is_parsed: p.flags & 1 == 1,
+            time_is_parsed: p.flags & FLAG_TIME_PARSED != 0,
             level: level_from_u8(p.level),
             template_id: p.template_id,
         })
@@ -821,14 +917,14 @@ impl LogIndex {
         }
     }
 
-    pub fn raw_bytes(&self, id: u32) -> Option<Vec<u8>> {
+    pub fn raw_slice(&self, id: u32) -> Option<Cow<'_, [u8]>> {
         let rec = self.record(id)?;
         let file = self.files.get(rec.file_id as usize)?;
         if rec.offset < file.min_retained_offset {
             return None;
         }
         let end = rec.offset.saturating_add(u64::from(rec.len));
-        let got = file.bytes.read_range(rec.offset, end);
+        let got = file.bytes.slice_range(rec.offset, end);
         if got.is_empty() && rec.len > 0 {
             None
         } else {
@@ -836,58 +932,71 @@ impl LogIndex {
         }
     }
 
-    fn resolve_val_ref<'a>(&'a self, block: &'a Block, val: PackedVal) -> FacetRef<'a> {
+    pub fn raw_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        self.raw_slice(id).map(Cow::into_owned)
+    }
+
+    fn resolve_decoded_ref<'a>(&'a self, block: &'a Block, val: DecodedVal) -> FacetRef<'a> {
         match val {
-            PackedVal::GlobalStr(sid) => FacetRef::Str(self.intern.resolve(sid)),
-            PackedVal::LocalStr(lid) => FacetRef::Str(&block.local_strings[lid as usize]),
-            PackedVal::Int(n) => FacetRef::Int(n),
-            PackedVal::Float(bits) => FacetRef::Float(f64::from_bits(bits)),
-            PackedVal::Bool(b) => FacetRef::Bool(b),
+            DecodedVal::GlobalStr(sid) => FacetRef::Str(self.intern.resolve(sid)),
+            DecodedVal::LocalStr(lid) => FacetRef::Str(block.facets.local_str(lid)),
+            DecodedVal::Int(n) => FacetRef::Int(n),
+            DecodedVal::Float(f) => FacetRef::Float(f),
+            DecodedVal::Bool(b) => FacetRef::Bool(b),
         }
     }
 
-    fn resolve_val_display(&self, block: &Block, val: PackedVal) -> String {
+    fn resolve_decoded_display(&self, block: &Block, val: DecodedVal) -> String {
         match val {
-            PackedVal::GlobalStr(sid) => self.intern.resolve(sid).to_string(),
-            PackedVal::LocalStr(lid) => block.local_strings[lid as usize].clone(),
-            PackedVal::Int(n) => n.to_string(),
-            PackedVal::Float(bits) => FacetValue::Float(f64::from_bits(bits)).display(),
-            PackedVal::Bool(b) => if b { "true" } else { "false" }.to_string(),
+            DecodedVal::GlobalStr(sid) => self.intern.resolve(sid).to_string(),
+            DecodedVal::LocalStr(lid) => block.facets.local_str(lid).to_string(),
+            DecodedVal::Int(n) => n.to_string(),
+            DecodedVal::Float(f) => FacetValue::Float(f).display(),
+            DecodedVal::Bool(b) => if b { "true" } else { "false" }.to_string(),
+        }
+    }
+
+    /// Visit every facet of event `id` (including elided default origin facets) without
+    /// allocating owned key/value `String`s.
+    pub fn visit_facets_ref(&self, id: u32, mut f: impl FnMut(&str, FacetRef<'_>)) {
+        let Some((bi, slot)) = self.locate_raw(id) else {
+            return;
+        };
+        let block = &self.blocks[bi];
+        if block.evicted {
+            return;
+        }
+        let ts = block
+            .base_ts_ns
+            .saturating_add(block.entries.ts_delta_ns(slot).unwrap_or(0));
+        block.facets.visit_slot(slot, ts, |kid, decoded| {
+            let kname = self.key_name(kid).unwrap_or("");
+            f(kname, self.resolve_decoded_ref(block, decoded));
+        });
+        let flags = block.entries.flags_at(slot).unwrap_or(0);
+        if flags & (FLAG_ELIDED_SOURCE | FLAG_ELIDED_HOST | FLAG_ELIDED_SERVICE) != 0 {
+            let origin = &self.files[block.file_id as usize].origin;
+            if flags & FLAG_ELIDED_SOURCE != 0 {
+                f("source", FacetRef::Str(&origin.name));
+            }
+            if flags & FLAG_ELIDED_HOST != 0 {
+                f("host", FacetRef::Str(&origin.host));
+            }
+            if flags & FLAG_ELIDED_SERVICE != 0 {
+                f("service", FacetRef::Str(&origin.service));
+            }
         }
     }
 
     pub fn facets_of(&self, id: u32) -> Vec<(String, FacetValue)> {
-        let Some((bi, slot)) = self.locate_raw(id) else {
-            return Vec::new();
-        };
-        let block = &self.blocks[bi];
-        if block.evicted {
-            return Vec::new();
-        }
-        let Some((start, end)) = block.facet_range(slot) else {
-            return Vec::new();
-        };
-        let mut out = Vec::with_capacity(end - start);
-        for i in start..end {
-            let key = self.key_name(block.facet_keys[i]).unwrap_or("").to_string();
-            let value = match block.facet_vals[i] {
-                PackedVal::GlobalStr(sid) => FacetValue::Str(self.intern.resolve(sid).to_string()),
-                PackedVal::LocalStr(lid) => {
-                    FacetValue::Str(block.local_strings[lid as usize].clone())
-                }
-                PackedVal::Int(n) => FacetValue::Int(n),
-                PackedVal::Float(bits) => FacetValue::Float(f64::from_bits(bits)),
-                PackedVal::Bool(b) => FacetValue::Bool(b),
-            };
-            out.push((key, value));
-        }
+        let mut out = Vec::new();
+        self.visit_facets_ref(id, |k, v| {
+            out.push((k.to_string(), v.to_owned_value()));
+        });
         out
     }
 
     pub fn facet_match_ref(&self, id: u32, key: &str, test: impl Fn(FacetRef<'_>) -> bool) -> bool {
-        let Some(&kid) = self.key_ids.get(key) else {
-            return false;
-        };
         let Some((bi, slot)) = self.locate_raw(id) else {
             return false;
         };
@@ -895,60 +1004,155 @@ impl LogIndex {
         if block.evicted {
             return false;
         }
-        let Some((start, end)) = block.facet_range(slot) else {
+        let flags = block.entries.flags_at(slot).unwrap_or(0);
+        if key == "source" && flags & FLAG_ELIDED_SOURCE != 0 {
+            return test(FacetRef::Str(
+                &self.files[block.file_id as usize].origin.name,
+            ));
+        }
+        if key == "host" && flags & FLAG_ELIDED_HOST != 0 {
+            return test(FacetRef::Str(
+                &self.files[block.file_id as usize].origin.host,
+            ));
+        }
+        if key == "service" && flags & FLAG_ELIDED_SERVICE != 0 {
+            return test(FacetRef::Str(
+                &self.files[block.file_id as usize].origin.service,
+            ));
+        }
+        let Some(&kid) = self.key_ids.get(key) else {
             return false;
         };
-        for i in start..end {
-            if block.facet_keys[i] != kid {
-                continue;
+        let ts = block
+            .base_ts_ns
+            .saturating_add(block.entries.ts_delta_ns(slot).unwrap_or(0));
+        let mut matched = false;
+        block.facets.visit_slot(slot, ts, |pair_kid, decoded| {
+            if !matched && pair_kid == kid && test(self.resolve_decoded_ref(block, decoded)) {
+                matched = true;
             }
-            if test(self.resolve_val_ref(block, block.facet_vals[i])) {
-                return true;
-            }
-        }
-        false
+        });
+        matched
     }
 
-    pub fn correlation(&self, id: &str) -> &[u32] {
-        self.correlation.get(id).map(Vec::as_slice).unwrap_or(&[])
+    fn has_correlation_value(&self, id: u32, expected: &str) -> bool {
+        let Some((bi, slot)) = self.locate_raw(id) else {
+            return false;
+        };
+        let block = &self.blocks[bi];
+        if block.evicted {
+            return false;
+        }
+        let ts = block
+            .base_ts_ns
+            .saturating_add(block.entries.ts_delta_ns(slot).unwrap_or(0));
+        let mut matched = false;
+        block.facets.visit_slot(slot, ts, |kid, decoded| {
+            if !matched
+                && self.key_name(kid).is_some_and(is_correlation_key)
+                && self.resolve_decoded_ref(block, decoded).eq_token(expected)
+            {
+                matched = true;
+            }
+        });
+        matched
+    }
+
+    pub fn correlation(&self, id: &str) -> Vec<u32> {
+        let mut out = self.correlation.candidates(id);
+        out.retain(|&eid| self.has_correlation_value(eid, id));
+        out
     }
 
     pub fn find_by_offset(&self, file_id: u32, offset: u64) -> Option<u32> {
-        let events = &self.files.get(file_id as usize)?.events;
-        let idx = events.partition_point(|&id| {
-            self.record(id)
-                .map(|r| r.offset + u64::from(r.len) <= offset)
+        let seqs = &self.files.get(file_id as usize)?.block_seqs;
+        let bidx = seqs.partition_point(|&bseq| {
+            self.block_by_seq(bseq)
+                .map(|(_, b)| b.evicted || b.end_offset <= offset)
                 .unwrap_or(true)
         });
-        let id = *events.get(idx)?;
-        let rec = self.record(id)?;
-        if offset >= rec.offset && offset < rec.offset + u64::from(rec.len) {
-            Some(id)
-        } else if idx > 0 {
-            let prev = events[idx - 1];
-            let rec = self.record(prev)?;
-            if offset >= rec.offset && offset < rec.offset + u64::from(rec.len) {
-                Some(prev)
-            } else {
-                None
+        for candidate_bidx in [bidx, bidx.saturating_sub(1)] {
+            let Some(&bseq) = seqs.get(candidate_bidx) else {
+                continue;
+            };
+            let Some((bi, block)) = self.block_by_seq(bseq) else {
+                continue;
+            };
+            if block.evicted || offset < block.base_offset || offset >= block.end_offset {
+                continue;
             }
-        } else {
-            None
+            let first = self.block_first[bi];
+            let n = block.entries.len();
+            // Binary search entries within the block (<= 128).
+            let mut lo = 0usize;
+            let mut hi = n;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let Some(u) = block.entries.get(mid) else {
+                    break;
+                };
+                let end = block
+                    .base_offset
+                    .saturating_add(u64::from(u.offset_delta))
+                    .saturating_add(u64::from(u.byte_len));
+                if end <= offset {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            for slot in [lo, lo.saturating_sub(1)] {
+                let Some(u) = block.entries.get(slot) else {
+                    continue;
+                };
+                let start = block.base_offset + u64::from(u.offset_delta);
+                let end = start + u64::from(u.byte_len);
+                if offset >= start && offset < end {
+                    let id = first + slot as u32;
+                    if self.record(id).is_some() {
+                        return Some(id);
+                    }
+                }
+            }
         }
+        None
     }
 
     pub fn find_by_line(&self, file_id: u32, line: u32) -> Option<u32> {
-        let events = &self.files.get(file_id as usize)?.events;
-        let idx = events.partition_point(|&id| {
-            self.record(id)
-                .map(|r| r.line.saturating_add(u32::from(r.span_lines.max(1))) <= line)
+        let seqs = &self.files.get(file_id as usize)?.block_seqs;
+        let bidx = seqs.partition_point(|&bseq| {
+            self.block_by_seq(bseq)
+                .map(|(_, b)| b.evicted || b.end_line <= line)
                 .unwrap_or(true)
         });
-        let id = *events.get(idx)?;
-        let rec = self.record(id)?;
-        let end = rec.line.saturating_add(u32::from(rec.span_lines.max(1)));
-        if line >= rec.line && line < end {
-            Some(id)
+        let &bseq = seqs.get(bidx)?;
+        let (bi, block) = self.block_by_seq(bseq)?;
+        if block.evicted || line < block.base_line || line >= block.end_line {
+            return None;
+        }
+        let first = self.block_first[bi];
+        let n = block.entries.len();
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let Some(u) = block.entries.get(mid) else {
+                break;
+            };
+            let start = block.base_line + u.line_delta;
+            let end = start.saturating_add(u32::from(u.span_lines.max(1)));
+            if end <= line {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let u = block.entries.get(lo)?;
+        let start = block.base_line + u.line_delta;
+        let end = start.saturating_add(u32::from(u.span_lines.max(1)));
+        if line >= start && line < end {
+            let id = first + lo as u32;
+            self.record(id).map(|_| id)
         } else {
             None
         }
@@ -981,10 +1185,7 @@ impl LogIndex {
     }
 
     pub fn sparse_index_bytes(&self) -> u64 {
-        self.blocks
-            .iter()
-            .map(|b| b.entries.len() as u64 * std::mem::size_of::<Packed>() as u64)
-            .sum()
+        self.blocks.iter().map(|b| b.entries.byte_size()).sum()
     }
 
     pub fn payload_bytes(&self) -> u64 {

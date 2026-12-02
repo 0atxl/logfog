@@ -224,14 +224,14 @@ Every event is tagged with `source`, `host`, and `service` when those are not al
 
 ## Architecture
 
-The index does not copy payloads. Local files are `mmap`ed (read-only). Stdin, SSH, Docker, journald, and compressed files live in a buffer. Each event is a **32-byte** packed record inside a block of up to 128 events:
+The index does not copy payloads. Local files are `mmap`ed (read-only). Stdin, SSH, Docker, journald, and compressed files live in a buffer or rolling spool. Open blocks (< 128 events) store **32-byte** packed records; once a block fills to 128 events it seals into **16-byte** lossless delta-encoded records (falling back to 32 bytes only when a single event exceeds 64 KiB, 255 folded lines, or lossless nanosecond scaling):
 
 ```text
-ts delta (i64) | offset delta (u32) | length (u32) | line delta (u32)
-template id (u32) | span (u16) | level (u8)
+open / overflow (32 B): ts delta (i64) | offset delta (u32) | length (u32) | line delta (u32) | template (u32) | span (u16) | level/flags (u16)
+sealed compact  (16 B): scaled ts delta (i32) | offset delta (u32) | length (u16) | template (u16) | line delta (u16) | span (u8) | level/flags (u8)
 ```
 
-`summary` reports `index_bytes` and `payload_bytes`. Thirty-two bytes is under 2% when the average event is longer than 1600 bytes, and higher for short lines (a 200-byte line is about 16% for the record alone). Facet values and the per-file id list sit beside that. Raw bytes are never duplicated into the index.
+Sealed blocks also elide default `source`/`host`/`service` origin facets, hoist block-constant facets and uniform key schemas once per block, pack facet values into 2-byte tagged integers/references, and keep high-cardinality strings in a flat per-block arena. `summary` reports `index_bytes`, `payload_bytes`, and process `resident_bytes` (`/proc/self/statm` on Linux). End-to-end memory budgets are **≤ 1.5× file size peak RSS** for static files (including the resident read-only `mmap`) and **flat bounded RSS** for rolling live streams. Raw bytes are never duplicated into the index.
 
 Drain is an in-process fixed-depth prefix tree (depth 4, counting the length root). Before clustering, UUIDs, IPs, durations, paths, hex, and numbers are masked to `<*>`. Templates track count, severity, first/last seen, and per-minute buckets. A spike is an error bucket of at least 5 that is more than 3× the previous baseline, or a brand-new all-error template at the end of a long span.
 
@@ -247,8 +247,8 @@ Fixtures live in `tests/fixtures/` (including pinned contract goldens in `tests/
 
 ## Limitations
 
-- Live append used to rescan the whole buffer on every line (about 4.2s for 10k lines and 256s for 80k on the review machine, roughly 4× per doubling). It now parses only the new suffix, in 256KiB windows. On this machine a release build appended 40k piped lines in 166ms (10k in 41ms, the next 30k in 125ms). `logfog summary` of an 80k-line, 7.6MB file took 0.26s with peak RSS 27MB (end RSS 28MB: index 2.6MB, payload 7.6MB). A 172MB file (1.38M short lines) took 5.8s with peak RSS 431MB and end RSS 441MB, about 2.6× the file. The earlier report was 763MB RSS for a 164MB file, about 4.7×.
-- The index record is 32 bytes and does not copy payloads, but facet values and Drain templates are still retained. `summary` prints `rss` from `/proc/self/statm`, which is the whole process, not just the record array. Short lines make the record array a larger fraction of the file than the 2% target.
+- Live append parses only the new suffix in 256 KiB windows (40k piped lines in 166 ms in release mode). For large static files, sealed-block compaction (16-byte records, 2-byte facet values, origin elision, schema deduplication, and flat correlation slabs) brings peak RSS well under 1.5× file size with the full read-only `mmap` resident: a 161.6 MiB / 1.38M-line plain/logfmt file uses **211.5 MiB peak RSS (1.31×, 21.1 MiB index)** and a 173.0 MiB / 1.38M-line JSON file with 345k multi-event `trace_id`s uses **251.6 MiB peak RSS (1.45×, 21.1 MiB index)** — down from 431 MB (2.6×).
+- `summary` prints `rss` from `/proc/self/statm`, which measures the whole process (including resident `mmap` pages), not just the record array.
 - `logfog run`, a live stdin pipe, and `--follow` remote streams (SSH, Docker, journald) spill to rolling segmented spools (`seg-*.log`, up to 64 MiB per segment) under `$XDG_STATE_HOME/logfog/sessions/` (`LOGFOG_STATE_DIR`). Once total retained bytes exceed `LOGFOG_RETAIN_MB` (default 512), the oldest segment and its in-memory index blocks/facets are evicted while latest lines continue streaming. Lookups on evicted event IDs or offsets return a clear `"evicted"` error. Re-running `logfog run --name <id>` starts a fresh session generation by default (pass `--append` to keep prior segments); `--attach` detects the reset and re-syncs automatically. Ephemeral stream spools clean up on exit. `--follow` of an already-on-disk file keeps a `Vec` copy so rotation can be appended.
 - Word path segments are not variables. `/api/v1/checkout` and `/api/v1/users` stay different templates. Numbers, UUIDs, and long hex inside a path still become `<*>`.
 - The browser requires the launch token. Do not publish the URL.

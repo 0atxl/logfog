@@ -64,7 +64,7 @@ impl Engine {
             has_ansi,
             min_retained_offset: 0,
             initial_min_retained_offset: 0,
-            events: VecDeque::new(),
+            block_seqs: VecDeque::new(),
         });
         self.consume(id, false);
         Ok(id)
@@ -89,7 +89,7 @@ impl Engine {
             has_ansi: false,
             min_retained_offset: 0,
             initial_min_retained_offset: 0,
-            events: VecDeque::new(),
+            block_seqs: VecDeque::new(),
         })
     }
 
@@ -116,7 +116,7 @@ impl Engine {
             has_ansi: false,
             min_retained_offset: min_retained,
             initial_min_retained_offset: min_retained,
-            events: VecDeque::new(),
+            block_seqs: VecDeque::new(),
         });
         self.consume(id, false);
         Ok(id)
@@ -155,7 +155,7 @@ impl Engine {
             has_ansi,
             min_retained_offset: 0,
             initial_min_retained_offset: 0,
-            events: VecDeque::new(),
+            block_seqs: VecDeque::new(),
         });
         self.consume(id, false);
         Ok(id)
@@ -289,7 +289,7 @@ impl Engine {
             let f = self.index.file_mut(id);
             f.path = Some(path.to_path_buf());
             f.inode = inode;
-            return Ok(self.index.file(id).events.iter().copied().collect());
+            return Ok(self.index.file_event_ids(id));
         }
         if disk_len == cur_len {
             return self.flush_if_stale(file_id);
@@ -420,7 +420,7 @@ impl Engine {
             .index
             .file(file_id)
             .bytes
-            .read_range(end, end.saturating_add(8 * 1024).min(total));
+            .slice_range(end, end.saturating_add(8 * 1024).min(total));
         if let Some(i) = probe.iter().position(|b| *b == b'\n') {
             end += i as u64 + 1;
         } else {
@@ -588,7 +588,7 @@ impl Engine {
     }
 
     fn event_text(&self, id: u32) -> Option<String> {
-        let raw = self.index.raw_bytes(id)?;
+        let raw = self.index.raw_slice(id)?;
         let text = String::from_utf8_lossy(&raw);
         if raw.contains(&0x1b) {
             Some(parser::strip_ansi(&text))
@@ -663,7 +663,7 @@ impl Engine {
     }
 
     fn display_message(&self, id: u32, rec: &Record) -> String {
-        let Some(raw) = self.index.raw_bytes(id) else {
+        let Some(raw) = self.index.raw_slice(id) else {
             return String::new();
         };
         let text = String::from_utf8_lossy(&raw);
@@ -972,7 +972,7 @@ impl Engine {
     }
 
     pub fn trace(&self, id: &str) -> Vec<EventPreview> {
-        let mut ids: Vec<u32> = self.index.correlation(id).to_vec();
+        let mut ids: Vec<u32> = self.index.correlation(id);
         if ids.is_empty() {
             // Fall back to a facet equality scan across the well-known keys.
             for key in [
