@@ -697,3 +697,172 @@ fn stable_drain_template_ids_across_processes_session_restarts_and_diff() {
         "template IDs must stay stable across session restarts"
     );
 }
+
+#[test]
+fn multi_process_run_tags_services_and_reports_exit_codes() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let out = bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args([
+            "run",
+            "--name",
+            "r13multi",
+            "-n",
+            "api",
+            "--",
+            "sh",
+            "-c",
+            "echo 'INFO api_started'; echo 'ERROR api_db_fail' >&2",
+            "-n",
+            "web",
+            "--",
+            "sh",
+            "-c",
+            "echo 'INFO web_ready'; echo 'WARN web_slow'",
+        ])
+        .assert()
+        .success();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+    assert!(stderr.contains("api exited 0"), "{stderr}");
+    assert!(stderr.contains("web exited 0"), "{stderr}");
+
+    let api_q = bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args(["query", "--attach", "r13multi", "--json", "service:api"])
+        .assert()
+        .success();
+    let api_json: serde_json::Value = serde_json::from_slice(&api_q.get_output().stdout).unwrap();
+    assert_eq!(api_json["total"], 2, "{api_json}");
+    for ev in api_json["events"].as_array().unwrap() {
+        assert_eq!(ev["service"], "api");
+        assert!(ev["message"].as_str().unwrap().contains("api_"));
+    }
+
+    let web_q = bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args(["query", "--attach", "r13multi", "--json", "service:web"])
+        .assert()
+        .success();
+    let web_json: serde_json::Value = serde_json::from_slice(&web_q.get_output().stdout).unwrap();
+    assert_eq!(web_json["total"], 2, "{web_json}");
+    for ev in web_json["events"].as_array().unwrap() {
+        assert_eq!(ev["service"], "web");
+        assert!(ev["message"].as_str().unwrap().contains("web_"));
+    }
+
+    let fail = bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args([
+            "run",
+            "--name",
+            "r13fail",
+            "-n",
+            "oksvc",
+            "--",
+            "sh",
+            "-c",
+            "echo ok",
+            "-n",
+            "badsvc",
+            "--",
+            "sh",
+            "-c",
+            "echo fail; exit 7",
+        ])
+        .assert()
+        .failure();
+    let fail_err = String::from_utf8_lossy(&fail.get_output().stderr);
+    assert!(fail_err.contains("oksvc exited 0"), "{fail_err}");
+    assert!(fail_err.contains("badsvc exited 7"), "{fail_err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_process_run_sigint_terminates_all_child_process_groups() {
+    use std::io::BufRead;
+    use std::time::{Duration, Instant};
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("logfog"))
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args([
+            "run",
+            "--name",
+            "r13sig",
+            "-n",
+            "api",
+            "--",
+            "sh",
+            "-c",
+            "sleep 60 & echo GRANDCHILD_A=$!; wait",
+            "-n",
+            "web",
+            "--",
+            "sh",
+            "-c",
+            "sleep 60 & echo GRANDCHILD_B=$!; wait",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut gc_a: Option<i32> = None;
+    let mut gc_b: Option<i32> = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (gc_a.is_none() || gc_b.is_none()) && Instant::now() < deadline {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        if let Some(rest) = line.split("GRANDCHILD_A=").nth(1) {
+            gc_a = rest.trim().parse().ok();
+        }
+        if let Some(rest) = line.split("GRANDCHILD_B=").nth(1) {
+            gc_b = rest.trim().parse().ok();
+        }
+    }
+    let gc_a = gc_a.expect("expected GRANDCHILD_A pid");
+    let gc_b = gc_b.expect("expected GRANDCHILD_B pid");
+
+    // Send SIGINT (Ctrl-C) directly to `logfog run`.
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGINT);
+    }
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let exited = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break Some(st);
+        }
+        if Instant::now() >= exit_deadline {
+            let _ = child.kill();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(exited.is_some(), "logfog run did not exit after SIGINT");
+
+    // Verify both grandchild `sleep 60` processes were terminated by process-group cleanup.
+    for (label, pid) in [("GRANDCHILD_A", gc_a), ("GRANDCHILD_B", gc_b)] {
+        let dead_deadline = Instant::now() + Duration::from_secs(2);
+        let dead = loop {
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc != 0 {
+                break true;
+            }
+            if Instant::now() >= dead_deadline {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert!(
+            dead,
+            "{label} (pid {pid}) survived SIGINT process-group teardown"
+        );
+    }
+}

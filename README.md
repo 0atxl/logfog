@@ -48,6 +48,7 @@ logfog context --id 0 --json app.log
 logfog markdown --id 0 --budget 2000 app.log
 logfog diff before.log after.log --json
 logfog run --name dev -- npm run dev                     # mirror output; spool a rolling session
+logfog run --name dev -n api -- npm run api -n web -- npm run web  # multi-process, tagged service:api/web
 logfog mcp --attach dev                                  # agent reads that session as it grows
 logfog query --attach dev --json --after 42 'level:error' # incremental cursor polling
 

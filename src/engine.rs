@@ -298,6 +298,13 @@ impl Engine {
                         .facets
                         .push(("stream".into(), crate::types::FacetValue::Str(stream)));
                 }
+                if let Some(service) = marker_state.service.clone() {
+                    if !parsed.facets.iter().any(|(k, _)| k == "service") {
+                        parsed
+                            .facets
+                            .push(("service".into(), crate::types::FacetValue::Str(service)));
+                    }
+                }
             }
             let fallback_ts = if parsed.ts_ns > 0 {
                 0
@@ -543,6 +550,13 @@ impl Engine {
                     parsed
                         .facets
                         .push(("stream".into(), crate::types::FacetValue::Str(stream)));
+                }
+                if let Some(service) = marker_state.service.clone() {
+                    if !parsed.facets.iter().any(|(k, _)| k == "service") {
+                        parsed
+                            .facets
+                            .push(("service".into(), crate::types::FacetValue::Str(service)));
+                    }
                 }
                 let fallback_ts = if parsed.ts_ns > 0 {
                     0
@@ -1368,26 +1382,43 @@ fn resident_rss() -> u64 {
 struct StreamMarkerState {
     stream: Option<String>,
     ts_ns: Option<i64>,
+    service: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StreamMarker {
+    pub stream: String,
+    pub ts_ns: Option<i64>,
+    pub service: Option<String>,
 }
 
 /// Parse an extensible `@@@LOGFOG-STREAM <stream>[ k=v ...]` marker line.
-/// Supports legacy `@@@LOGFOG-STREAM stdout` as well as `@@@LOGFOG-STREAM stdout ts=<unix_ns>`
-/// and ignores unknown future `k=v` tags (e.g. R13 `service=`).
-pub(crate) fn parse_stream_marker(line: &str) -> Option<(String, Option<i64>)> {
+/// Supports legacy `@@@LOGFOG-STREAM stdout`, R11 `ts=<unix_ns>`, R13 `service=<name>`,
+/// and ignores unknown future `k=v` tags.
+pub(crate) fn parse_stream_marker(line: &str) -> Option<StreamMarker> {
     let rest = line
         .trim_end_matches('\r')
         .strip_prefix("@@@LOGFOG-STREAM ")?;
     let mut parts = rest.split_whitespace();
     let stream = parts.next()?.to_string();
     let mut ts_ns = None;
+    let mut service = None;
     for kv in parts {
         if let Some(raw_ts) = kv.strip_prefix("ts=") {
             if let Ok(parsed) = raw_ts.parse::<i64>() {
                 ts_ns = Some(parsed);
             }
+        } else if let Some(svc) = kv.strip_prefix("service=") {
+            if !svc.is_empty() {
+                service = Some(svc.to_string());
+            }
         }
     }
-    Some((stream, ts_ns))
+    Some(StreamMarker {
+        stream,
+        ts_ns,
+        service,
+    })
 }
 
 fn note_stream(suffix: &[u8], scanned: &mut usize, rel: usize, current: &mut StreamMarkerState) {
@@ -1398,9 +1429,10 @@ fn note_stream(suffix: &[u8], scanned: &mut usize, rel: usize, current: &mut Str
     }
     let chunk = String::from_utf8_lossy(&suffix[start..end]);
     for line in chunk.split('\n') {
-        if let Some((stream, ts_ns)) = parse_stream_marker(line) {
-            current.stream = Some(stream);
-            current.ts_ns = ts_ns;
+        if let Some(marker) = parse_stream_marker(line) {
+            current.stream = Some(marker.stream);
+            current.ts_ns = marker.ts_ns;
+            current.service = marker.service;
         }
     }
     *scanned = end;
@@ -2022,21 +2054,37 @@ mod tests {
     fn parse_stream_marker_supports_legacy_ts_and_future_tags() {
         assert_eq!(
             parse_stream_marker("@@@LOGFOG-STREAM stdout"),
-            Some(("stdout".to_string(), None))
+            Some(StreamMarker {
+                stream: "stdout".to_string(),
+                ts_ns: None,
+                service: None,
+            })
         );
         assert_eq!(
             parse_stream_marker("@@@LOGFOG-STREAM stderr ts=1796200000000000000\r"),
-            Some(("stderr".to_string(), Some(1_796_200_000_000_000_000)))
+            Some(StreamMarker {
+                stream: "stderr".to_string(),
+                ts_ns: Some(1_796_200_000_000_000_000),
+                service: None,
+            })
         );
         assert_eq!(
             parse_stream_marker(
                 "@@@LOGFOG-STREAM stdout service=api ts=1796200000123456789 pid=42"
             ),
-            Some(("stdout".to_string(), Some(1_796_200_000_123_456_789)))
+            Some(StreamMarker {
+                stream: "stdout".to_string(),
+                ts_ns: Some(1_796_200_000_123_456_789),
+                service: Some("api".to_string()),
+            })
         );
         assert_eq!(
             parse_stream_marker("@@@LOGFOG-STREAM stderr ts=notanumber service=worker"),
-            Some(("stderr".to_string(), None))
+            Some(StreamMarker {
+                stream: "stderr".to_string(),
+                ts_ns: None,
+                service: Some("worker".to_string()),
+            })
         );
         assert_eq!(parse_stream_marker("INFO ordinary log line"), None);
     }
