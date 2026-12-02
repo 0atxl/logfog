@@ -260,7 +260,7 @@ Fixtures live in `tests/fixtures/` (including pinned contract goldens in `tests/
 - Pretty-printed multi-line JSON is not reassembled. One JSON object per line.
 - The TUI is a keyboard list and a pattern view, not the full facet sidebar.
 - The browser binds to loopback, checks `Host`, and does not emit permissive CORS. It has a launch token instead of a user account.
-- Drain state is in-process and forgotten when the process exits. Spike notes need a real time range; a one-second fixture usually has none.
+- Drain template snapshots are persisted under `$XDG_STATE_HOME/logfog/` (`sessions/<id>/drain.json` for `run`/`--attach` sessions and `drain/<hash>.json` for file datasets) so template IDs stay stable across separate processes and session restarts. Spike notes need a real time range; a one-second fixture usually has none.
 - Relative time bounds (`since:`, `from:`, `until:`, `to:`) anchor to **wall-clock time** whenever any loaded source is live (`stdin`, `run`/`--attach`, `--follow`), and stay relative to the **newest event timestamp** for static files. `logfog run` stamps each spooled line with its wall-clock arrival time (`@@@LOGFOG-STREAM <stream> ts=<unix_ns>`) so detached `--attach` queries remain accurate even on timeless output.
 
 ## License

@@ -361,8 +361,9 @@ fn cmd_markdown(args: MarkdownArgs) -> Result<()> {
 }
 
 fn cmd_diff(args: DiffArgs) -> Result<()> {
-    let left = load_named(&args.left)?;
-    let right = load_named(&args.right)?;
+    let left = load_named(&args.left, None)?;
+    let left_snap = left.drain.to_snapshot();
+    let right = load_named(&args.right, Some(&left_snap))?;
     let redact = crate::redact::redaction_enabled(args.no_redact);
     let mode = if args.json {
         BudgetMode::Json
@@ -388,14 +389,27 @@ fn cmd_diff(args: DiffArgs) -> Result<()> {
     Ok(())
 }
 
-fn load_named(name: &str) -> Result<Engine> {
+fn load_named(name: &str, seed: Option<&crate::drain::DrainSnapshot>) -> Result<Engine> {
+    let mut engine = Engine::new();
+    if let Some(snap) = seed {
+        engine.drain.seed_from_snapshot(snap);
+    }
     if crate::state::session_exists(name) {
-        let mut engine = Engine::new();
         engine.ingest_session(name, false)?;
         return Ok(engine);
     }
-    let mut engine = Engine::new();
-    engine.ingest_paths(&[name.to_string()], false)?;
+    let paths = [name.to_string()];
+    let snap_path = seed
+        .is_none()
+        .then(|| crate::state::dataset_drain_path(&paths))
+        .flatten();
+    let prev = snap_path
+        .as_deref()
+        .and_then(|p| engine.load_drain_snapshot(p));
+    engine.ingest_paths(&paths, false)?;
+    if let Some(path) = snap_path {
+        engine.save_drain_snapshot_if_changed(&path, prev.as_ref());
+    }
     Ok(engine)
 }
 
@@ -558,7 +572,7 @@ fn cmd_ui(common: Common) -> Result<()> {
             "pass log files, a glob, --attach, --ssh, --docker, --journald, or pipe stdin. Try `logfog --help`."
         ));
     } else {
-        engine::load_batch(&req)?
+        load_batch_with_drain_snapshot(&req, common.attach.as_deref())?
     };
     let mut follow_sessions = Vec::new();
     if let Some(id) = &common.attach {
@@ -614,13 +628,36 @@ fn load_common_with_attach(
     let mut req = request_from(common);
     // `mcp` owns stdin for JSON-RPC and must never ingest it as logs.
     req.read_stdin = allow_stdin && stdin_wanted(common) && !std::io::stdin().is_terminal();
-    let mut engine = engine::load_batch(&req)?;
+    let mut engine = load_batch_with_drain_snapshot(&req, common.attach.as_deref())?;
     let attached = if let Some(id) = &common.attach {
         Some(engine.ingest_session(id, follow_attached)?)
     } else {
         None
     };
     Ok((engine, attached))
+}
+
+fn load_batch_with_drain_snapshot(req: &LoadRequest, attach: Option<&str>) -> Result<Engine> {
+    let mut engine = Engine::new();
+    let snap_path = if let Some(id) = attach {
+        if crate::state::session_exists(id) {
+            Some(crate::state::session_drain_path(id))
+        } else {
+            None
+        }
+    } else {
+        crate::state::dataset_drain_path(&req.paths)
+    };
+    let prev = snap_path
+        .as_deref()
+        .and_then(|p| engine.load_drain_snapshot(p));
+    engine::load_batch_into(&mut engine, req)?;
+    if attach.is_none() {
+        if let Some(path) = snap_path {
+            engine.save_drain_snapshot_if_changed(&path, prev.as_ref());
+        }
+    }
+    Ok(engine)
 }
 
 fn request_from(common: &Common) -> LoadRequest {

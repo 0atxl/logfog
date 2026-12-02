@@ -45,6 +45,39 @@ pub fn meta_path(id: &str) -> PathBuf {
     session_dir(id).join("meta.json")
 }
 
+pub fn session_drain_path(id: &str) -> PathBuf {
+    session_dir(id).join("drain.json")
+}
+
+/// Deterministic Drain snapshot path under `$LOGFOG_STATE_DIR/drain/` for a set of
+/// local input paths (canonicalized and sorted). Returns `None` when no paths are given.
+pub fn dataset_drain_path(paths: &[String]) -> Option<PathBuf> {
+    let mut keys: Vec<String> = paths
+        .iter()
+        .filter(|p| p.as_str() != "-")
+        .map(|p| {
+            std::fs::canonicalize(p)
+                .map(|c| c.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| p.clone())
+        })
+        .collect();
+    if keys.is_empty() {
+        return None;
+    }
+    keys.sort();
+    keys.dedup();
+    let mut h: u64 = 0xcbf29ce484222325;
+    for k in &keys {
+        for &b in k.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    Some(ensure_root().join("drain").join(format!("{h:016x}.json")))
+}
+
 pub fn session_exists(id: &str) -> bool {
     meta_path(id).is_file()
         || spool_path(id).is_file()

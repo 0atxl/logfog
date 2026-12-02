@@ -8,14 +8,55 @@
 //! collapse when they were not masked up front.
 
 use crate::types::Level;
+use anyhow::Result;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::OnceLock;
 
 const DEPTH_TOKENS: usize = 3;
 const SIM_THRESHOLD: f64 = 0.5;
 const MAX_FALLBACK_SCAN: usize = 64;
 const BUCKET_NS: i64 = 60_000_000_000;
+const SNAPSHOT_VERSION: u32 = 1;
+pub const MAX_SNAPSHOT_TEMPLATES: usize = 16_384;
+
+/// Serializable Drain template table used to preserve stable template IDs across
+/// separate processes and session restarts. Index `i` corresponds to template ID `i`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DrainSnapshot {
+    pub version: u32,
+    pub templates: Vec<Vec<String>>,
+}
+
+impl DrainSnapshot {
+    pub fn load(path: &Path) -> Option<Self> {
+        let bytes = std::fs::read(path).ok()?;
+        let snap: Self = serde_json::from_slice(&bytes).ok()?;
+        if snap.version != SNAPSHOT_VERSION || snap.templates.len() > MAX_SNAPSHOT_TEMPLATES {
+            return None;
+        }
+        Some(snap)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if self.templates.is_empty() || self.templates.len() > MAX_SNAPSHOT_TEMPLATES {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_vec(self)?;
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, json)?;
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp, path)?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Cluster {
@@ -60,6 +101,47 @@ impl Miner {
             by_len: HashMap::new(),
             by_len_clusters: HashMap::new(),
             clusters: Vec::new(),
+        }
+    }
+
+    /// Capture the current template table (index == template ID) for cross-run stability.
+    pub fn to_snapshot(&self) -> DrainSnapshot {
+        DrainSnapshot {
+            version: SNAPSHOT_VERSION,
+            templates: self.clusters.iter().map(|c| c.tokens.clone()).collect(),
+        }
+    }
+
+    /// Construct a `Miner` pre-seeded from a saved snapshot with zero counts so
+    /// incoming events match their previously assigned template IDs.
+    pub fn from_snapshot(snap: &DrainSnapshot) -> Self {
+        let mut miner = Self::new();
+        miner.seed_from_snapshot(snap);
+        miner
+    }
+
+    /// Seed an empty `Miner` from a persisted snapshot. No-op if clusters already exist.
+    pub fn seed_from_snapshot(&mut self, snap: &DrainSnapshot) {
+        if !self.clusters.is_empty() || snap.version != SNAPSHOT_VERSION {
+            return;
+        }
+        for tokens in snap.templates.iter().take(MAX_SNAPSHOT_TEMPLATES) {
+            let id = self.clusters.len() as u32;
+            let len = tokens.len();
+            self.clusters.push(Cluster {
+                id,
+                template: tokens.join(" "),
+                tokens: tokens.clone(),
+                count: 0,
+                levels: [0; 7],
+                first_ns: 0,
+                last_ns: 0,
+                first_event: 0,
+                last_event: 0,
+                buckets: Vec::new(),
+            });
+            self.insert_tree_dedup(len, tokens, id);
+            self.by_len_clusters.entry(len).or_default().push(id);
         }
     }
 
@@ -127,17 +209,32 @@ impl Miner {
 
     fn candidates(&self, len: usize, tokens: &[String]) -> Option<Vec<u32>> {
         let root = *self.by_len.get(&len)?;
-        let mut node = root;
         let limit = DEPTH_TOKENS.min(tokens.len());
+        let mut frontier = vec![root];
+        let mut next_frontier = Vec::new();
         for token in tokens.iter().take(limit) {
-            let children = &self.nodes[node].children;
-            if let Some(next) = children.get(token).or_else(|| children.get("<*>")) {
-                node = *next;
-            } else {
+            next_frontier.clear();
+            for &node in &frontier {
+                let children = &self.nodes[node].children;
+                if let Some(&exact) = children.get(token) {
+                    next_frontier.push(exact);
+                }
+                if token != "<*>" {
+                    if let Some(&wild) = children.get("<*>") {
+                        next_frontier.push(wild);
+                    }
+                }
+            }
+            if next_frontier.is_empty() {
                 return Some(Vec::new());
             }
+            std::mem::swap(&mut frontier, &mut next_frontier);
         }
-        Some(self.nodes[node].clusters.clone())
+        let mut out = Vec::new();
+        for node in frontier {
+            out.extend_from_slice(&self.nodes[node].clusters);
+        }
+        Some(out)
     }
 
     fn insert_tree(&mut self, len: usize, tokens: &[String], id: u32) {
@@ -280,6 +377,7 @@ fn similarity(a: &[String], b: &[String]) -> f64 {
     }
     let mut matches = 0usize;
     let mut literal_matches = 0usize;
+    let mut all_match_or_wild = true;
     for (x, y) in a.iter().zip(b) {
         if x == y {
             matches += 1;
@@ -289,10 +387,19 @@ fn similarity(a: &[String], b: &[String]) -> f64 {
         } else if x.starts_with('/') && y.starts_with('/') {
             // Keep distinct literal route/path endpoints as separate templates.
             return 0.0;
+        } else if x == "<*>" && !y.starts_with('/') {
+            // Wildcard slot in an existing/seeded template matches any non-path token.
+        } else {
+            all_match_or_wild = false;
         }
     }
     if literal_matches == 0 {
         return 0.0;
+    }
+    if all_match_or_wild {
+        // Guaranteed match for an instance of an already-generalized template,
+        // preferring more specific templates (more literal tokens) over looser ones.
+        return 1.0 + (literal_matches as f64) / (a.len() as f64 + 1.0);
     }
     matches as f64 / a.len() as f64
 }
@@ -473,5 +580,52 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(b, c);
         assert_eq!(miner.clusters.len(), 2);
+    }
+
+    #[test]
+    fn snapshot_preserves_template_ids_across_reordered_runs() {
+        let mut first = Miner::new();
+        let id_login = first.observe("User alice logged in from 10.0.0.1", Level::Info, 1);
+        let id_login_2 = first.observe("User bob logged in from 10.0.0.2", Level::Info, 2);
+        assert_eq!(id_login, id_login_2);
+        let id_err = first.observe(
+            "Failed query on /api/v1/checkout after 45ms",
+            Level::Error,
+            3,
+        );
+        let id_users = first.observe("Failed query on /api/v1/users after 12ms", Level::Error, 4);
+        assert_ne!(id_err, id_users);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drain.json");
+        first.to_snapshot().save(&path).unwrap();
+
+        let loaded = DrainSnapshot::load(&path).unwrap();
+        let mut second = Miner::from_snapshot(&loaded);
+        // Feed templates in reverse order on a fresh Miner: every ID must match run 1.
+        assert_eq!(
+            second.observe("Failed query on /api/v1/users after 99ms", Level::Error, 10),
+            id_users
+        );
+        assert_eq!(
+            second.observe(
+                "Failed query on /api/v1/checkout after 88ms",
+                Level::Error,
+                11
+            ),
+            id_err
+        );
+        assert_eq!(
+            second.observe("User charlie logged in from 10.0.0.9", Level::Info, 12),
+            id_login
+        );
+        assert_eq!(
+            second.clusters[id_err as usize].template,
+            "Failed query on /api/v1/checkout after <*>"
+        );
+        assert_eq!(
+            second.clusters[id_users as usize].template,
+            "Failed query on /api/v1/users after <*>"
+        );
     }
 }

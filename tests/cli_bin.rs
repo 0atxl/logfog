@@ -595,3 +595,105 @@ fn live_since_wall_clock_for_stdin_and_run_attach_vs_static_file() {
         .unwrap()
         .contains("recent_timeless_10s_ago"));
 }
+
+#[test]
+fn stable_drain_template_ids_across_processes_session_restarts_and_diff() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let log = fixture("demo.log");
+    let log_str = log.to_str().unwrap();
+
+    // 1. Running `patterns --json` twice in separate processes yields identical template IDs.
+    let run1 = bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args(["patterns", "--json", log_str])
+        .assert()
+        .success();
+    let run2 = bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args(["patterns", "--json", log_str])
+        .assert()
+        .success();
+    let j1: serde_json::Value = serde_json::from_slice(&run1.get_output().stdout).unwrap();
+    let j2: serde_json::Value = serde_json::from_slice(&run2.get_output().stdout).unwrap();
+    assert_eq!(j1["patterns"], j2["patterns"]);
+
+    // 2. `logfog diff` reports zero changes for identical inputs.
+    let diff = bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args(["diff", "--json", log_str, log_str])
+        .assert()
+        .success();
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff.get_output().stdout).unwrap();
+    assert_eq!(diff_json["total"], 0, "{diff_json}");
+    assert!(diff_json["diffs"].as_array().unwrap().is_empty());
+
+    // 3. Restarting a named `logfog run` session with templates arriving in reverse order
+    //    preserves the exact template IDs via `$STATE/sessions/<id>/drain.json`.
+    bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args([
+            "run",
+            "--name",
+            "r12sess",
+            "--",
+            "sh",
+            "-c",
+            "echo 'INFO GET /api/v1/checkout 200'; echo 'ERROR db timeout on shard 7'",
+        ])
+        .assert()
+        .success();
+    let p1 = bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args(["patterns", "--attach", "r12sess", "--json"])
+        .assert()
+        .success();
+    let pj1: serde_json::Value = serde_json::from_slice(&p1.get_output().stdout).unwrap();
+    let ids1: std::collections::BTreeMap<String, u64> = pj1["patterns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["template"].as_str().unwrap().to_string(),
+                p["id"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(ids1.len(), 2, "{ids1:?}");
+
+    // Restart same session (fresh generation!) emitting the second template first.
+    bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args([
+            "run",
+            "--name",
+            "r12sess",
+            "--",
+            "sh",
+            "-c",
+            "echo 'ERROR db timeout on shard 99'; echo 'INFO GET /api/v1/checkout 201'",
+        ])
+        .assert()
+        .success();
+    let p2 = bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args(["patterns", "--attach", "r12sess", "--json"])
+        .assert()
+        .success();
+    let pj2: serde_json::Value = serde_json::from_slice(&p2.get_output().stdout).unwrap();
+    let ids2: std::collections::BTreeMap<String, u64> = pj2["patterns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["template"].as_str().unwrap().to_string(),
+                p["id"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ids1, ids2,
+        "template IDs must stay stable across session restarts"
+    );
+}

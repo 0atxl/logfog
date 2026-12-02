@@ -1,6 +1,6 @@
 //! The in-memory engine: files + sparse index + Drain miner.
 
-use crate::drain::{self, Miner};
+use crate::drain::{self, DrainSnapshot, Miner};
 use crate::index::{FileBytes, IndexedFile, LogIndex, Record};
 use crate::parser::{self, ParsedEvent, RawGroup};
 use crate::query::{self, FieldOp, Pred, Query};
@@ -122,6 +122,22 @@ impl Engine {
         })
     }
 
+    /// Seed an empty engine's Drain miner from a persisted snapshot on disk.
+    pub fn load_drain_snapshot(&mut self, path: &Path) -> Option<DrainSnapshot> {
+        let snap = DrainSnapshot::load(path)?;
+        self.drain.seed_from_snapshot(&snap);
+        Some(snap)
+    }
+
+    /// Persist the current Drain snapshot atomically if it changed since `previous`.
+    pub fn save_drain_snapshot_if_changed(&self, path: &Path, previous: Option<&DrainSnapshot>) {
+        let current = self.drain.to_snapshot();
+        if current.templates.is_empty() || previous == Some(&current) {
+            return;
+        }
+        let _ = current.save(path);
+    }
+
     pub fn ingest_session(&mut self, session_id: &str, _followable: bool) -> Result<u32> {
         if !crate::state::session_exists(session_id) {
             anyhow::bail!("no session {session_id}");
@@ -131,6 +147,12 @@ impl Engine {
     }
 
     pub fn ingest_session_dir(&mut self, dir: &Path, label: &str) -> Result<u32> {
+        let drain_path = dir.join("drain.json");
+        let prev_snap = if self.drain.clusters.is_empty() {
+            self.load_drain_snapshot(&drain_path)
+        } else {
+            None
+        };
         let bytes = FileBytes::open_rolling_reader(dir.to_path_buf())?;
         let min_retained = bytes.min_retained_offset();
         let id = self.index.add_file(IndexedFile {
@@ -149,6 +171,7 @@ impl Engine {
             block_seqs: VecDeque::new(),
         });
         self.consume(id, false);
+        self.save_drain_snapshot_if_changed(&drain_path, prev_snap.as_ref());
         Ok(id)
     }
 
@@ -1605,13 +1628,17 @@ pub struct TemplateDelta {
 
 pub fn diff_templates(left: &Engine, right: &Engine) -> Vec<TemplateDelta> {
     use std::collections::{BTreeMap, BTreeSet};
-    let mut a = BTreeMap::new();
-    let mut b = BTreeMap::new();
+    let mut a: BTreeMap<String, u64> = BTreeMap::new();
+    let mut b: BTreeMap<String, u64> = BTreeMap::new();
     for cluster in &left.drain.clusters {
-        a.insert(cluster.template.clone(), cluster.count);
+        if cluster.count > 0 {
+            *a.entry(cluster.template.clone()).or_default() += cluster.count;
+        }
     }
     for cluster in &right.drain.clusters {
-        b.insert(cluster.template.clone(), cluster.count);
+        if cluster.count > 0 {
+            *b.entry(cluster.template.clone()).or_default() += cluster.count;
+        }
     }
     let mut names = BTreeSet::new();
     names.extend(a.keys().cloned());
@@ -1909,9 +1936,15 @@ fn file_inode(meta: &std::fs::Metadata) -> Option<u64> {
     }
 }
 
-/// Load every source named by the CLI, in batch mode.
+/// Load every source named by the CLI into a fresh `Engine`, in batch mode.
 pub fn load_batch(opts: &LoadRequest) -> Result<Engine> {
     let mut engine = Engine::new();
+    load_batch_into(&mut engine, opts)?;
+    Ok(engine)
+}
+
+/// Load every source named by the CLI into an existing (optionally Drain-seeded) `Engine`.
+pub fn load_batch_into(engine: &mut Engine, opts: &LoadRequest) -> Result<()> {
     if opts.read_stdin {
         engine.ingest_stdin()?;
     }
@@ -1938,7 +1971,7 @@ pub fn load_batch(opts: &LoadRequest) -> Result<Engine> {
             bytes,
         )?;
     }
-    Ok(engine)
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
