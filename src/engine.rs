@@ -24,6 +24,7 @@ pub struct Engine {
     pub drain: Miner,
     stdin_id: Option<u32>,
     pub hold_since: HashMap<u32, Instant>,
+    clock_override_ns: Option<i64>,
 }
 
 impl Default for Engine {
@@ -39,7 +40,33 @@ impl Engine {
             drain: Miner::new(),
             stdin_id: None,
             hold_since: HashMap::new(),
+            clock_override_ns: None,
         }
+    }
+
+    /// Override the wall-clock anchor used by live-source relative time queries (`since:`/`until:`),
+    /// primarily for deterministic tests. Pass `None` to restore real wall-clock time.
+    pub fn set_clock_override_ns(&mut self, now_ns: Option<i64>) {
+        self.clock_override_ns = now_ns;
+    }
+
+    fn current_wall_ns(&self) -> i64 {
+        self.clock_override_ns.unwrap_or_else(now_unix_ns)
+    }
+
+    /// Reference timestamp (unix nanoseconds) for relative time bounds (`since:`, `from:`,
+    /// `until:`, `to:`): wall-clock time when any loaded source is live (`stdin`, `run`/`--attach`,
+    /// `--follow`), or the newest event timestamp (`index.max_ts`) for static files.
+    pub fn query_anchor_ns(&self) -> i64 {
+        if self.index.has_live_source() {
+            self.current_wall_ns()
+        } else {
+            self.index.max_ts
+        }
+    }
+
+    fn parse_query(&self, q: &str) -> Result<Query> {
+        query::parse(q, self.query_anchor_ns())
     }
 
     pub fn ingest_bytes(&mut self, origin: Origin, data: Vec<u8>) -> Result<u32> {
@@ -154,7 +181,7 @@ impl Engine {
             indexed_upto: 0,
             next_line: 1,
             last_ts_ns: 0,
-            live: false,
+            live: followable,
             has_ansi,
             min_retained_offset: 0,
             initial_min_retained_offset: 0,
@@ -184,7 +211,7 @@ impl Engine {
     pub fn ingest_stdin(&mut self) -> Result<usize> {
         let mut buf = Vec::new();
         std::io::stdin().read_to_end(&mut buf)?;
-        self.ingest_bytes(Origin::named(SourceKind::Stdin, "stdin", "stdin"), buf)?;
+        self.ingest_live_bytes(Origin::named(SourceKind::Stdin, "stdin", "stdin"), buf)?;
         Ok(1)
     }
 
@@ -235,21 +262,27 @@ impl Engine {
         let consumed = usize::try_from(new_upto).unwrap_or(0).min(chunk.len());
         let tagged = memchr::memmem::find(chunk, b"@@@LOGFOG-STREAM ").is_some();
         let mut scanned = 0usize;
-        let mut stream_now: Option<String> = None;
+        let mut marker_state = StreamMarkerState::default();
         let mut events = Vec::with_capacity(groups.len());
         let arrival_now = now_unix_ns();
         for group in groups {
             let mut parsed = parser::interpret(&group.first, &group.rest, origin);
             if tagged {
                 let rel = usize::try_from(group.offset).unwrap_or(chunk.len());
-                note_stream(chunk, &mut scanned, rel, &mut stream_now);
-                if let Some(stream) = stream_now.clone() {
+                note_stream(chunk, &mut scanned, rel, &mut marker_state);
+                if let Some(stream) = marker_state.stream.clone() {
                     parsed
                         .facets
                         .push(("stream".into(), crate::types::FacetValue::Str(stream)));
                 }
             }
-            let fallback_ts = if parsed.ts_ns > 0 { 0 } else { arrival_now };
+            let fallback_ts = if parsed.ts_ns > 0 {
+                0
+            } else if let Some(ts) = marker_state.ts_ns.filter(|&t| t > 0) {
+                ts
+            } else {
+                arrival_now
+            };
             let event_ts = if parsed.ts_ns > 0 {
                 parsed.ts_ns
             } else {
@@ -455,10 +488,17 @@ impl Engine {
             return Vec::new();
         }
         let origin = self.index.file(file_id).origin.clone();
-        let live_arrival = streaming || self.index.file(file_id).live;
+        // Existing on-disk bytes in `--follow` files are historical until newly appended
+        // (`streaming == true`), whereas live streams, piped stdin, and session spools stamp
+        // timeless lines with wall-clock arrival time (when no explicit or marker timestamp exists).
+        let live_arrival = {
+            let f = self.index.file(file_id);
+            streaming
+                || (f.live && (f.path.is_none() || matches!(f.bytes, FileBytes::RollingReader(_))))
+        };
         let mut last_ts = self.index.file(file_id).last_ts_ns;
         let mut pos = start;
-        let mut stream_now: Option<String> = None;
+        let mut marker_state = StreamMarkerState::default();
         let mut next_line = self.index.file(file_id).next_line.max(1);
         while pos < total {
             let (end, at_end) = self.chunk_end(file_id, pos, total);
@@ -474,20 +514,19 @@ impl Engine {
                 if tagged {
                     let rel =
                         usize::try_from(group.offset.saturating_sub(pos)).unwrap_or(chunk.len());
-                    note_stream(&chunk, &mut scanned, rel, &mut stream_now);
-                    if let Some(stream) = stream_now.clone() {
-                        parsed
-                            .facets
-                            .push(("stream".into(), crate::types::FacetValue::Str(stream)));
-                    }
+                    note_stream(&chunk, &mut scanned, rel, &mut marker_state);
+                }
+                if let Some(stream) = marker_state.stream.clone() {
+                    parsed
+                        .facets
+                        .push(("stream".into(), crate::types::FacetValue::Str(stream)));
                 }
                 let fallback_ts = if parsed.ts_ns > 0 {
                     0
+                } else if let Some(ts) = marker_state.ts_ns.filter(|&t| t > 0) {
+                    ts
                 } else if live_arrival {
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as i64)
-                        .unwrap_or(0)
+                    self.current_wall_ns()
                 } else {
                     last_ts
                 };
@@ -511,6 +550,9 @@ impl Engine {
             let committed = usize::try_from(new_upto - pos)
                 .unwrap_or(0)
                 .min(chunk.len());
+            if tagged && scanned < committed {
+                note_stream(&chunk, &mut scanned, committed, &mut marker_state);
+            }
             let newlines = chunk[..committed].iter().filter(|b| **b == b'\n').count() as u32;
             next_line = next_line.saturating_add(newlines);
             pos = new_upto;
@@ -598,7 +640,7 @@ impl Engine {
     }
 
     pub fn query(&self, q: &str) -> Result<Vec<u32>> {
-        let parsed = query::parse(q, self.index.max_ts)?;
+        let parsed = self.parse_query(q)?;
         Ok(self.search(&parsed, None, None))
     }
 
@@ -707,7 +749,7 @@ impl Engine {
         let query = if q.trim().is_empty() {
             None
         } else {
-            Some(query::parse(q, self.index.max_ts)?)
+            Some(self.parse_query(q)?)
         };
         let ids = if let Some(q) = query.as_ref() {
             self.search_unsorted_since(q, None, None, cursor.min_seq_exclusive)
@@ -850,7 +892,7 @@ impl Engine {
         let ids = if q.trim().is_empty() {
             self.index.live_ids_after(cursor.min_seq_exclusive)
         } else {
-            let parsed = query::parse(q, self.index.max_ts)?;
+            let parsed = self.parse_query(q)?;
             self.search_unsorted_since(&parsed, None, None, cursor.min_seq_exclusive)
         };
         let mut acc: HashMap<u32, PatAcc> = HashMap::new();
@@ -1035,7 +1077,7 @@ impl Engine {
                     .collect(),
             });
         }
-        let parsed = query::parse(q, self.index.max_ts)?;
+        let parsed = self.parse_query(q)?;
         let ids = self.search_unsorted_since(&parsed, None, None, 0);
         Ok(self.histogram_ids(&ids, buckets))
     }
@@ -1124,7 +1166,7 @@ impl Engine {
         let parsed = if req.query.trim().is_empty() {
             Query { preds: Vec::new() }
         } else {
-            query::parse(req.query, self.index.max_ts)?
+            self.parse_query(req.query)?
         };
         let mut ids = self.search_since(&parsed, req.from_ns, req.to_ns, cursor.min_seq_exclusive);
         if req.newest_first {
@@ -1215,7 +1257,7 @@ impl Engine {
         let ids = if q.trim().is_empty() {
             self.index.live_ids_after(cursor.min_seq_exclusive)
         } else {
-            let parsed = query::parse(q, self.index.max_ts)?;
+            let parsed = self.parse_query(q)?;
             self.search_unsorted_since(&parsed, None, None, cursor.min_seq_exclusive)
         };
         Ok(self.facets_for_ids(&ids, limit))
@@ -1299,7 +1341,33 @@ fn resident_rss() -> u64 {
     pages.saturating_mul(4096)
 }
 
-fn note_stream(suffix: &[u8], scanned: &mut usize, rel: usize, current: &mut Option<String>) {
+#[derive(Default)]
+struct StreamMarkerState {
+    stream: Option<String>,
+    ts_ns: Option<i64>,
+}
+
+/// Parse an extensible `@@@LOGFOG-STREAM <stream>[ k=v ...]` marker line.
+/// Supports legacy `@@@LOGFOG-STREAM stdout` as well as `@@@LOGFOG-STREAM stdout ts=<unix_ns>`
+/// and ignores unknown future `k=v` tags (e.g. R13 `service=`).
+pub(crate) fn parse_stream_marker(line: &str) -> Option<(String, Option<i64>)> {
+    let rest = line
+        .trim_end_matches('\r')
+        .strip_prefix("@@@LOGFOG-STREAM ")?;
+    let mut parts = rest.split_whitespace();
+    let stream = parts.next()?.to_string();
+    let mut ts_ns = None;
+    for kv in parts {
+        if let Some(raw_ts) = kv.strip_prefix("ts=") {
+            if let Ok(parsed) = raw_ts.parse::<i64>() {
+                ts_ns = Some(parsed);
+            }
+        }
+    }
+    Some((stream, ts_ns))
+}
+
+fn note_stream(suffix: &[u8], scanned: &mut usize, rel: usize, current: &mut StreamMarkerState) {
     let end = rel.min(suffix.len());
     let start = (*scanned).min(end);
     if start == end {
@@ -1307,8 +1375,9 @@ fn note_stream(suffix: &[u8], scanned: &mut usize, rel: usize, current: &mut Opt
     }
     let chunk = String::from_utf8_lossy(&suffix[start..end]);
     for line in chunk.split('\n') {
-        if let Some(rest) = line.strip_prefix("@@@LOGFOG-STREAM ") {
-            *current = Some(rest.trim().to_string());
+        if let Some((stream, ts_ns)) = parse_stream_marker(line) {
+            current.stream = Some(stream);
+            current.ts_ns = ts_ns;
         }
     }
     *scanned = end;
@@ -1910,4 +1979,61 @@ pub fn followed_paths(paths: &[String]) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_stream_marker_supports_legacy_ts_and_future_tags() {
+        assert_eq!(
+            parse_stream_marker("@@@LOGFOG-STREAM stdout"),
+            Some(("stdout".to_string(), None))
+        );
+        assert_eq!(
+            parse_stream_marker("@@@LOGFOG-STREAM stderr ts=1796200000000000000\r"),
+            Some(("stderr".to_string(), Some(1_796_200_000_000_000_000)))
+        );
+        assert_eq!(
+            parse_stream_marker(
+                "@@@LOGFOG-STREAM stdout service=api ts=1796200000123456789 pid=42"
+            ),
+            Some(("stdout".to_string(), Some(1_796_200_000_123_456_789)))
+        );
+        assert_eq!(
+            parse_stream_marker("@@@LOGFOG-STREAM stderr ts=notanumber service=worker"),
+            Some(("stderr".to_string(), None))
+        );
+        assert_eq!(parse_stream_marker("INFO ordinary log line"), None);
+    }
+
+    #[test]
+    fn consume_carries_stream_marker_across_256k_chunk_boundary() {
+        let mut raw = Vec::new();
+        // Fill just under one 256 KiB chunk with plain lines, then place a marker at the
+        // chunk tail so its payload line lands in the next chunk.
+        let filler = b"INFO padding line for chunk boundary test 0123456789abcdef\n";
+        while raw.len() < 256 * 1024 - 10 {
+            raw.extend_from_slice(filler);
+        }
+        let marker_ts: i64 = 1_796_200_123_000_000_000;
+        raw.extend_from_slice(format!("@@@LOGFOG-STREAM stderr ts={marker_ts}\n").as_bytes());
+        raw.extend_from_slice(b"ERROR line_after_chunk_boundary\n");
+
+        let mut engine = Engine::new();
+        engine
+            .ingest_live_bytes(Origin::named(SourceKind::File, "spool", "spool"), raw)
+            .unwrap();
+        let hits = engine.query("\"line_after_chunk_boundary\"").unwrap();
+        assert_eq!(hits.len(), 1);
+        let id = hits[0];
+        let rec = engine.record(id).unwrap();
+        assert_eq!(rec.ts_ns, marker_ts);
+        let prev = engine.preview(id).unwrap();
+        assert_eq!(
+            prev.facets.get("stream").map(String::as_str),
+            Some("stderr")
+        );
+    }
 }

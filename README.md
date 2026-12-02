@@ -96,8 +96,8 @@ level:error service:api status:>=500 -service:healthcheck "timeout" /disk full/ 
 | `-field:value` | Exclude rows whose facet matches. |
 | `"substring"` | Case-insensitive substring over the raw event (ANSI stripped). |
 | `/regex/i` | Regex. Add `i` for case-insensitive. |
-| `since:1h` `from:` | Lower time bound. A duration is relative to the **newest event**, so historical files still match. An absolute RFC3339 timestamp is used as-is. |
-| `until:` `to:` | Upper time bound. |
+| `since:1h` `from:` | Lower time bound. For live sources (`stdin`, `run`/`--attach`, `--follow`), durations are relative to **wall-clock time** (`now - duration`). For static files, durations stay relative to the **newest event**, so historical files still match. Absolute RFC3339 timestamps are used as-is. |
+| `until:` `to:` | Upper time bound (uses the same live wall-clock vs. static newest-event anchor for relative durations). |
 | `template:12` | Events assigned to Drain template id 12. |
 
 ## Browser explorer
@@ -261,7 +261,7 @@ Fixtures live in `tests/fixtures/` (including pinned contract goldens in `tests/
 - The TUI is a keyboard list and a pattern view, not the full facet sidebar.
 - The browser binds to loopback, checks `Host`, and does not emit permissive CORS. It has a launch token instead of a user account.
 - Drain state is in-process and forgotten when the process exits. Spike notes need a real time range; a one-second fixture usually has none.
-- `since:1h` is relative to the newest timestamp in the loaded data, not the wall clock.
+- Relative time bounds (`since:`, `from:`, `until:`, `to:`) anchor to **wall-clock time** whenever any loaded source is live (`stdin`, `run`/`--attach`, `--follow`), and stay relative to the **newest event timestamp** for static files. `logfog run` stamps each spooled line with its wall-clock arrival time (`@@@LOGFOG-STREAM <stream> ts=<unix_ns>`) so detached `--attach` queries remain accurate even on timeless output.
 
 ## License
 

@@ -491,6 +491,12 @@ impl LogIndex {
         self.files.iter().any(|f| f.initial_min_retained_offset > 0)
     }
 
+    /// True if any loaded source is live (`stdin`, `run`/`--attach`, or `--follow`),
+    /// meaning relative time queries (`since:`, `until:`, etc.) anchor to wall-clock time.
+    pub fn has_live_source(&self) -> bool {
+        self.files.iter().any(|f| f.live)
+    }
+
     pub fn live_count(&self) -> u32 {
         self.live_events
     }

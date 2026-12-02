@@ -8,6 +8,7 @@ use anyhow::{anyhow, Result};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn run_command(name: Option<String>, append: bool, cmd: &[String]) -> Result<()> {
     if cmd.is_empty() {
@@ -67,11 +68,7 @@ fn copy_stream<R: std::io::Read, W: Write>(
     let mut reader = BufReader::new(pipe);
     let mut buf = Vec::new();
     let mut record = Vec::new();
-    let marker = if is_err {
-        b"@@@LOGFOG-STREAM stderr\n".as_slice()
-    } else {
-        b"@@@LOGFOG-STREAM stdout\n".as_slice()
-    };
+    let stream_name = if is_err { "stderr" } else { "stdout" };
     loop {
         buf.clear();
         let Ok(n) = reader.read_until(b'\n', &mut buf) else {
@@ -80,10 +77,16 @@ fn copy_stream<R: std::io::Read, W: Write>(
         if n == 0 {
             break;
         }
+        let arrival_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
         let _ = terminal.write_all(&buf[..n]);
         let _ = terminal.flush();
         record.clear();
-        record.extend_from_slice(marker);
+        // Extensible marker format: `@@@LOGFOG-STREAM <stream> ts=<unix_ns>`
+        // (backward-compatible with legacy `@@@LOGFOG-STREAM <stream>` and ready for future k=v tags).
+        let _ = writeln!(record, "@@@LOGFOG-STREAM {stream_name} ts={arrival_ns}");
         record.extend_from_slice(&buf[..n]);
         if !buf[..n].ends_with(b"\n") {
             record.push(b'\n');

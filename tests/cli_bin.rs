@@ -464,3 +464,134 @@ fn attach_works_across_cli_and_rejects_missing_session() {
         .unwrap()
         .contains("db timeout"));
 }
+
+#[test]
+fn live_since_wall_clock_for_stdin_and_run_attach_vs_static_file() {
+    use logfog::spool::RollingSpoolWriter;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let sec = 1_000_000_000i64;
+
+    // 1. Static historical fixture: `since:2s` stays relative to newest event (`max_ts`).
+    let static_out = bin()
+        .args([
+            "query",
+            "--json",
+            "since:2s",
+            fixture("query.log").to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let static_json: serde_json::Value =
+        serde_json::from_slice(&static_out.get_output().stdout).unwrap();
+    assert!(
+        static_json["total"].as_u64().unwrap() > 0,
+        "historical static file must still match relative to max_ts: {static_json}"
+    );
+
+    // 2. Piped stdin: wall-clock anchor excludes a line 10m in the past and includes a recent line.
+    let old_rfc = logfog::timeutil::format_ns(now_ns - 600 * sec).unwrap();
+    let fresh_rfc = logfog::timeutil::format_ns(now_ns - 10 * sec).unwrap();
+    let stdin_payload = format!(
+        "{old_rfc} INFO stdin_old_event\n{fresh_rfc} ERROR stdin_fresh_event\nINFO stdin_timeless_now\n"
+    );
+    let stdin_out = bin()
+        .args(["query", "--json", "since:2m", "-"])
+        .write_stdin(stdin_payload)
+        .assert()
+        .success();
+    let stdin_json: serde_json::Value =
+        serde_json::from_slice(&stdin_out.get_output().stdout).unwrap();
+    assert_eq!(stdin_json["total"], 2, "{stdin_json}");
+    let msgs: Vec<&str> = stdin_json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["message"].as_str())
+        .collect();
+    assert!(msgs.iter().any(|m| m.contains("stdin_fresh_event")));
+    assert!(msgs.iter().any(|m| m.contains("stdin_timeless_now")));
+    assert!(!msgs.iter().any(|m| m.contains("stdin_old_event")));
+
+    // 3. Real `logfog run` stamps `@@@LOGFOG-STREAM <stream> ts=<unix_ns>`, and detached `--attach`
+    //    matches recent timeless lines via `since:2m`.
+    let state_dir = tempfile::tempdir().unwrap();
+    bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args([
+            "run",
+            "--name",
+            "r11live",
+            "--",
+            "sh",
+            "-c",
+            "echo 'INFO freshly_emitted_stdout'; echo 'ERROR freshly_emitted_stderr' >&2",
+        ])
+        .assert()
+        .success();
+
+    let seg_dir = state_dir.path().join("sessions").join("r11live");
+    let seg_text = std::fs::read_dir(&seg_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .find(|e| e.file_name().to_string_lossy().ends_with(".log"))
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .expect("run must create a spool segment");
+    assert!(
+        seg_text.contains("@@@LOGFOG-STREAM stdout ts="),
+        "expected stdout ts= marker in spool: {seg_text}"
+    );
+    assert!(
+        seg_text.contains("@@@LOGFOG-STREAM stderr ts="),
+        "expected stderr ts= marker in spool: {seg_text}"
+    );
+
+    let live_attach = bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args(["query", "--attach", "r11live", "--json", "since:2m"])
+        .assert()
+        .success();
+    let live_json: serde_json::Value =
+        serde_json::from_slice(&live_attach.get_output().stdout).unwrap();
+    assert_eq!(live_json["total"], 2, "{live_json}");
+
+    // 4. Synthetic detached session with timeless lines stamped `now - 10m` vs `now - 10s`:
+    //    proves detached `--attach` respects original spool arrival time rather than query-time now.
+    let aged_dir = state_dir.path().join("sessions").join("r11aged");
+    let mut writer = RollingSpoolWriter::open(aged_dir, 1024 * 1024, true, false).unwrap();
+    writer
+        .write_record(
+            format!(
+                "@@@LOGFOG-STREAM stdout ts={}\nINFO aged_timeless_10m_ago\n",
+                now_ns - 600 * sec
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    writer
+        .write_record(
+            format!(
+                "@@@LOGFOG-STREAM stderr ts={}\nERROR recent_timeless_10s_ago\n",
+                now_ns - 10 * sec
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+    let aged_attach = bin()
+        .env("LOGFOG_STATE_DIR", state_dir.path())
+        .args(["query", "--attach", "r11aged", "--json", "since:2m"])
+        .assert()
+        .success();
+    let aged_json: serde_json::Value =
+        serde_json::from_slice(&aged_attach.get_output().stdout).unwrap();
+    assert_eq!(aged_json["total"], 1, "{aged_json}");
+    assert!(aged_json["events"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("recent_timeless_10s_ago"));
+}

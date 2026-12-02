@@ -635,7 +635,7 @@ fn request_from(common: &Common) -> LoadRequest {
         docker: common.docker.clone(),
         journald: common.journald.clone(),
         read_stdin: false,
-        follow: false,
+        follow: common.follow,
         remote_lines: common.remote_lines,
     }
 }

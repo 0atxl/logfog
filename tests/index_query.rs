@@ -161,3 +161,142 @@ fn sealed_blocks_compact_to_16b_and_preserve_origin_facets_and_lookups() {
         vec![126, 127, 128]
     );
 }
+
+#[test]
+fn relative_time_bounds_anchor_to_wall_clock_for_live_and_max_ts_for_static() {
+    use logfog::spool::RollingSpoolWriter;
+    use logfog::types::{Origin, SourceKind};
+
+    const SEC: i64 = 1_000_000_000;
+    const MIN: i64 = 60 * SEC;
+    // Fixed synthetic wall clock: 2026-12-02T12:00:00Z
+    let now_ns = logfog::timeutil::parse_time_str("2026-12-02T12:00:00Z").unwrap();
+
+    // 1. Static historical fixture (2026-11-15 timestamps): `since:` and `until:` stay anchored
+    //    to `max_ts`, NOT wall clock, so historical files still match.
+    let mut static_eng = Engine::new();
+    static_eng.set_clock_override_ns(Some(now_ns));
+    static_eng
+        .ingest_path(&fixture("query.log"), false)
+        .unwrap();
+    assert!(!static_eng.index.has_live_source());
+    assert_eq!(static_eng.query_anchor_ns(), static_eng.index.max_ts);
+    let recent_static = static_eng.query("since:2s").unwrap();
+    assert!(!recent_static.is_empty());
+    let mid_static = static_eng.query("since:4s until:1s").unwrap();
+    assert!(!mid_static.is_empty());
+    assert!(mid_static.len() < static_eng.len() as usize);
+
+    // 2. Live source (`ingest_live_bytes`, equivalent to piped stdin): `since:2m` and
+    //    `since:5m until:1m` anchor to wall clock.
+    let live_log = concat!(
+        "2026-12-02T11:50:00Z INFO old_10m\n",
+        "2026-12-02T11:57:00Z INFO mid_3m\n",
+        "2026-12-02T11:59:30Z ERROR fresh_30s\n",
+    );
+    let mut live_eng = Engine::new();
+    live_eng.set_clock_override_ns(Some(now_ns));
+    live_eng
+        .ingest_live_bytes(
+            Origin::named(SourceKind::Stdin, "stdin", "stdin"),
+            live_log.as_bytes().to_vec(),
+        )
+        .unwrap();
+    assert!(live_eng.index.has_live_source());
+    assert_eq!(live_eng.query_anchor_ns(), now_ns);
+    let since_2m = live_eng.query("since:2m").unwrap();
+    assert_eq!(since_2m.len(), 1);
+    assert!(live_eng
+        .preview(since_2m[0])
+        .unwrap()
+        .message
+        .contains("fresh_30s"));
+
+    // Symmetry: `since:5m until:1m` returns only `mid_3m` (3m before wall clock).
+    let window = live_eng.query("since:5m until:1m").unwrap();
+    assert_eq!(window.len(), 1);
+    assert!(live_eng
+        .preview(window[0])
+        .unwrap()
+        .message
+        .contains("mid_3m"));
+
+    // 3. Detached rolling spool session with `@@@LOGFOG-STREAM ... ts=<unix_ns>` markers:
+    //    timeless lines retain their original spool arrival time rather than query-time `now`,
+    //    while explicit in-line timestamps still take precedence over marker `ts=`.
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer =
+        RollingSpoolWriter::open(dir.path().to_path_buf(), 1024 * 1024, true, false).unwrap();
+    let old_ts = now_ns - 10 * MIN;
+    let mid_ts = now_ns - 3 * MIN;
+    let fresh_ts = now_ns - 30 * SEC;
+    writer
+        .write_record(
+            format!("@@@LOGFOG-STREAM stdout ts={old_ts}\nINFO timeless_old_10m\n").as_bytes(),
+        )
+        .unwrap();
+    writer
+        .write_record(
+            format!("@@@LOGFOG-STREAM stderr ts={mid_ts} service=worker\nWARN timeless_mid_3m\n")
+                .as_bytes(),
+        )
+        .unwrap();
+    writer
+        .write_record(
+            format!("@@@LOGFOG-STREAM stdout ts={fresh_ts}\nERROR timeless_fresh_30s\n").as_bytes(),
+        )
+        .unwrap();
+    writer
+        .write_record(
+            format!(
+                "@@@LOGFOG-STREAM stdout ts={fresh_ts}\n2026-12-02T11:45:00Z INFO explicit_old_ts\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+    let mut attached = Engine::new();
+    attached.set_clock_override_ns(Some(now_ns));
+    attached
+        .ingest_session_dir(dir.path(), "session:dev")
+        .unwrap();
+    assert!(attached.index.has_live_source());
+
+    let att_2m = attached.query("since:2m").unwrap();
+    assert_eq!(att_2m.len(), 1);
+    assert!(attached
+        .preview(att_2m[0])
+        .unwrap()
+        .message
+        .contains("timeless_fresh_30s"));
+
+    let att_window = attached.query("since:5m until:1m").unwrap();
+    assert_eq!(att_window.len(), 1);
+    let mid_prev = attached.preview(att_window[0]).unwrap();
+    assert!(mid_prev.message.contains("timeless_mid_3m"));
+    assert_eq!(
+        mid_prev.facets.get("stream").map(String::as_str),
+        Some("stderr")
+    );
+
+    // 4. Mixed sources (historical static file + attached live session): anchors to wall clock.
+    let mut mixed = Engine::new();
+    mixed.set_clock_override_ns(Some(now_ns));
+    mixed.ingest_path(&fixture("query.log"), false).unwrap();
+    mixed.ingest_session_dir(dir.path(), "session:dev").unwrap();
+    assert!(mixed.index.has_live_source());
+    let mixed_2m = mixed.query("since:2m").unwrap();
+    assert_eq!(mixed_2m.len(), 1);
+    assert!(mixed
+        .preview(mixed_2m[0])
+        .unwrap()
+        .message
+        .contains("timeless_fresh_30s"));
+
+    // 5. `--follow` on a file (`followable = true`) marks the source live -> wall-clock anchor.
+    let mut followed = Engine::new();
+    followed.set_clock_override_ns(Some(now_ns));
+    followed.ingest_path(&fixture("query.log"), true).unwrap();
+    assert!(followed.index.has_live_source());
+    assert_eq!(followed.query("since:2m").unwrap().len(), 0);
+}

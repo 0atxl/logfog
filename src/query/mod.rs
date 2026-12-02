@@ -4,8 +4,9 @@
 //! level:error service:api status:>=500 -service:healthcheck "timeout" /disk/ since:1h
 //! ```
 //!
-//! Relative durations (`since:1h`) are measured from the newest timestamp in the
-//! index, so historical files still match.
+//! Relative durations (`since:1h`, `until:5m`) are measured from the anchor
+//! timestamp supplied by the engine: wall-clock time for live sources (`stdin`,
+//! `run`/`--attach`, `--follow`), and the newest event timestamp for static files.
 
 pub mod plan;
 
