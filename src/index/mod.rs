@@ -251,14 +251,74 @@ impl Interner {
     }
 }
 
+pub struct DiskFile {
+    file: std::fs::File,
+    len: u64,
+}
+
+impl DiskFile {
+    pub fn open(path: &std::path::Path) -> anyhow::Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Self { file, len })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn set_len(&mut self, len: u64) {
+        self.len = len;
+    }
+
+    pub fn read_range(&self, start: u64, end: u64) -> Vec<u8> {
+        let end = end.min(self.len);
+        if start >= end {
+            return Vec::new();
+        }
+        let Ok(want) = usize::try_from(end - start) else {
+            return Vec::new();
+        };
+        let mut buf = vec![0u8; want];
+        match read_file_at(&self.file, &mut buf, start) {
+            Ok(n) => {
+                buf.truncate(n);
+                buf
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
 pub enum FileBytes {
     Map(Mmap),
     Buf(Vec<u8>),
+    /// Read-only handle to a live followed on-disk file; reads via `pread`/seek
+    /// without copying the file into RAM or mapping growing pages.
+    DiskFile(DiskFile),
     RollingWriter(RollingSpoolWriter),
     RollingReader(RollingSpoolReader),
 }
 
 impl FileBytes {
+    pub fn open_disk(path: &std::path::Path) -> anyhow::Result<Self> {
+        Ok(Self::DiskFile(DiskFile::open(path)?))
+    }
+
+    pub fn set_disk_len(&mut self, len: u64) -> bool {
+        match self {
+            Self::DiskFile(d) => {
+                d.set_len(len);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn open_rolling_writer(
         dir: PathBuf,
         retain_bytes: u64,
@@ -281,7 +341,7 @@ impl FileBytes {
         match self {
             Self::Map(m) => m,
             Self::Buf(b) => b,
-            Self::RollingWriter(_) | Self::RollingReader(_) => &[],
+            Self::DiskFile(_) | Self::RollingWriter(_) | Self::RollingReader(_) => &[],
         }
     }
 
@@ -294,6 +354,7 @@ impl FileBytes {
         match self {
             Self::Map(m) => m.len() as u64,
             Self::Buf(b) => b.len() as u64,
+            Self::DiskFile(d) => d.len(),
             Self::RollingWriter(w) => w.logical_len(),
             Self::RollingReader(r) => r.logical_len(),
         }
@@ -304,6 +365,7 @@ impl FileBytes {
         match self {
             Self::Map(m) => m.len() as u64,
             Self::Buf(b) => b.len() as u64,
+            Self::DiskFile(d) => d.len(),
             Self::RollingWriter(w) => w.disk_bytes(),
             Self::RollingReader(r) => r.disk_bytes(),
         }
@@ -312,7 +374,7 @@ impl FileBytes {
     /// Lowest logical offset still available (bytes strictly below this were evicted).
     pub fn min_retained_offset(&self) -> u64 {
         match self {
-            Self::Map(_) | Self::Buf(_) => 0,
+            Self::Map(_) | Self::Buf(_) | Self::DiskFile(_) => 0,
             Self::RollingWriter(w) => w.min_retained_offset(),
             Self::RollingReader(r) => r.min_retained_offset(),
         }
@@ -322,7 +384,7 @@ impl FileBytes {
         self.byte_len() == 0
     }
 
-    /// Zero-copy slice borrow for `Map`/`Buf` sources; allocates only for on-disk rolling spools.
+    /// Zero-copy slice borrow for `Map`/`Buf` sources; allocates only for on-disk files/spools.
     pub fn slice_range(&self, start: u64, end: u64) -> Cow<'_, [u8]> {
         let end = end.min(self.byte_len());
         if start >= end {
@@ -331,6 +393,7 @@ impl FileBytes {
         match self {
             Self::Map(m) => Cow::Borrowed(&m[start as usize..end as usize]),
             Self::Buf(b) => Cow::Borrowed(&b[start as usize..end as usize]),
+            Self::DiskFile(d) => Cow::Owned(d.read_range(start, end)),
             Self::RollingWriter(w) => Cow::Owned(w.read_range(start, end)),
             Self::RollingReader(r) => Cow::Owned(r.read_range(start, end)),
         }
@@ -350,7 +413,7 @@ impl FileBytes {
                 true
             }
             Self::RollingWriter(w) => w.write_record(extra).is_ok(),
-            Self::Map(_) | Self::RollingReader(_) => false,
+            Self::Map(_) | Self::DiskFile(_) | Self::RollingReader(_) => false,
         }
     }
 

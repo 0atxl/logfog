@@ -14,17 +14,42 @@ use tokio::sync::broadcast;
 
 const BATCH_MAX_BYTES: usize = 64 * 1024;
 const BATCH_MAX_LINES: usize = 256;
+/// Slow fallback poll only for network filesystems (NFS/SMB) where kernel notify does not fire.
+const NETWORK_FS_FALLBACK_POLL: Duration = Duration::from_secs(10);
+const SESSION_FALLBACK_POLL: Duration = Duration::from_secs(5);
+const HELD_TAIL_FLUSH_DELAY: Duration = Duration::from_millis(450);
 
 pub async fn follow_path(engine: SharedEngine, path: PathBuf, tx: broadcast::Sender<String>) {
+    follow_path_with_fallback(engine, path, tx, Some(NETWORK_FS_FALLBACK_POLL)).await;
+}
+
+/// Event-driven file follower backed by `notify` v9. When `fallback_poll` is `None`,
+/// zero periodic polling occurs (pure kernel file-watcher events + one-shot held-stack flush).
+pub async fn follow_path_with_fallback(
+    engine: SharedEngine,
+    path: PathBuf,
+    tx: broadcast::Sender<String>,
+    fallback_poll: Option<Duration>,
+) {
     let parent = path
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."))
         .to_path_buf();
-    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(8);
+    let target_name = path.file_name().map(|s| s.to_os_string());
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(16);
     let mut watcher =
         match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if res.is_ok() {
-                let _ = wake_tx.blocking_send(());
+            if let Ok(ev) = res {
+                let relevant = ev.paths.is_empty()
+                    || target_name.as_ref().is_none_or(|want| {
+                        ev.paths
+                            .iter()
+                            .any(|p| p.file_name().is_some_and(|n| n == want.as_os_str()))
+                    });
+                if relevant {
+                    let _ = wake_tx.try_send(());
+                }
             }
         }) {
             Ok(w) => w,
@@ -36,18 +61,52 @@ pub async fn follow_path(engine: SharedEngine, path: PathBuf, tx: broadcast::Sen
     if let Err(err) = watcher.watch(&parent, notify::RecursiveMode::NonRecursive) {
         eprintln!("logfog: watch {}: {err}", parent.display());
     }
-    let mut ticker = tokio::time::interval(Duration::from_millis(700));
+    let mut fallback = fallback_poll.map(|period| {
+        let mut iv = tokio::time::interval(period);
+        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        iv
+    });
+    if let Some(iv) = fallback.as_mut() {
+        iv.tick().await; // consume immediate first tick
+    }
+    let mut held_tail = false;
     loop {
-        tokio::select! {
-            _ = wake_rx.recv() => {}
-            _ = ticker.tick() => {}
+        if held_tail {
+            let flush = tokio::time::sleep(HELD_TAIL_FLUSH_DELAY);
+            tokio::pin!(flush);
+            tokio::select! {
+                res = wake_rx.recv() => { if res.is_none() { break; } }
+                _ = &mut flush => {}
+                _ = async {
+                    match fallback.as_mut() {
+                        Some(iv) => { iv.tick().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+            }
+        } else {
+            tokio::select! {
+                res = wake_rx.recv() => { if res.is_none() { break; } }
+                _ = async {
+                    match fallback.as_mut() {
+                        Some(iv) => { iv.tick().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+            }
         }
+        // Coalesce any bursts queued while waking.
+        while wake_rx.try_recv().is_ok() {}
         let eng = engine.clone();
         let p = path.clone();
-        let ids =
-            tokio::task::spawn_blocking(move || eng.write().poll_path(&p).unwrap_or_default())
-                .await
-                .unwrap_or_default();
+        let (ids, still_held) = tokio::task::spawn_blocking(move || {
+            let mut guard = eng.write();
+            let ids = guard.poll_path(&p).unwrap_or_default();
+            (ids, guard.has_held_tail())
+        })
+        .await
+        .unwrap_or_default();
+        held_tail = still_held;
         broadcast_ids(&engine, &tx, ids).await;
     }
 }
@@ -58,10 +117,10 @@ pub async fn follow_session(
     session_dir: PathBuf,
     tx: broadcast::Sender<String>,
 ) {
-    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(8);
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(16);
     let _watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if res.is_ok() {
-            let _ = wake_tx.blocking_send(());
+            let _ = wake_tx.try_send(());
         }
     }) {
         Ok(mut w) => {
@@ -75,17 +134,35 @@ pub async fn follow_session(
             None
         }
     };
-    let mut ticker = tokio::time::interval(Duration::from_millis(250));
+    let mut fallback = tokio::time::interval(SESSION_FALLBACK_POLL);
+    fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    fallback.tick().await;
+    let mut held_tail = false;
     loop {
-        tokio::select! {
-            _ = wake_rx.recv() => {}
-            _ = ticker.tick() => {}
+        if held_tail {
+            let flush = tokio::time::sleep(HELD_TAIL_FLUSH_DELAY);
+            tokio::pin!(flush);
+            tokio::select! {
+                _ = wake_rx.recv() => {}
+                _ = &mut flush => {}
+                _ = fallback.tick() => {}
+            }
+        } else {
+            tokio::select! {
+                _ = wake_rx.recv() => {}
+                _ = fallback.tick() => {}
+            }
         }
+        while wake_rx.try_recv().is_ok() {}
         let eng = engine.clone();
-        let ids =
-            tokio::task::spawn_blocking(move || eng.write().poll_file(file_id).unwrap_or_default())
-                .await
-                .unwrap_or_default();
+        let (ids, still_held) = tokio::task::spawn_blocking(move || {
+            let mut guard = eng.write();
+            let ids = guard.poll_file(file_id).unwrap_or_default();
+            (ids, guard.has_held_tail())
+        })
+        .await
+        .unwrap_or_default();
+        held_tail = still_held;
         broadcast_ids(&engine, &tx, ids).await;
     }
 }

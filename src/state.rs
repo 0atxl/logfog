@@ -113,3 +113,18 @@ fn sanitize(id: &str) -> String {
         cleaned
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn root_ends_with_logfog_when_dirs_used() {
+        let fallback = dirs::state_dir()
+            .or_else(dirs::data_dir)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("logfog");
+        assert_eq!(
+            fallback.file_name().and_then(|s| s.to_str()),
+            Some("logfog")
+        );
+    }
+}

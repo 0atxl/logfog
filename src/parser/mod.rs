@@ -205,12 +205,13 @@ impl StackFold {
             Some((svc, body)) => (Some(svc.to_string()), body),
             None => (None, raw_line),
         };
+        let head = head_slice(line, 256);
         Self {
             active: is_stack_header(line),
             saw_frame: false,
             soft_left: 4,
             finished: false,
-            python: line.contains("Traceback"),
+            python: head.contains("Traceback"),
             compose_svc,
         }
     }
@@ -222,11 +223,11 @@ impl StackFold {
             (None, Some(_)) => return false,
             (None, None) => raw_line,
         };
-        let trimmed = line.trim();
+        let trimmed = line.trim_start();
         if trimmed.is_empty() {
             return self.active;
         }
-        if line.contains("Traceback") {
+        if head_slice(trimmed, 256).contains("Traceback") {
             self.python = true;
         }
         if is_stack_header(line) {
@@ -589,7 +590,10 @@ pub fn split_compose(line: &str) -> Option<(&str, &str)> {
 /// Like `split_compose`, but peels only one separator space after `|` so
 /// indented continuation lines keep their leading whitespace for stack folding.
 pub fn split_compose_preserve_indent(line: &str) -> Option<(&str, &str)> {
-    let pipe = line.find('|')?;
+    let bytes = line.as_bytes();
+    // Service name is capped at 80 bytes plus optional surrounding spaces.
+    let limit = bytes.len().min(96);
+    let pipe = memchr(b'|', &bytes[..limit])?;
     if pipe == 0
         || !line
             .as_bytes()
@@ -635,8 +639,19 @@ fn is_access_line(line: &str) -> bool {
     access::parse_access(line).is_some()
 }
 
+fn head_slice(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 pub fn is_stack_header(s: &str) -> bool {
-    let t = s.trim();
+    let t = head_slice(s.trim_start(), 256);
     t.starts_with("Traceback (most recent call last)")
         || t.starts_with("stack backtrace:")
         || t.starts_with("Stack trace:")
@@ -674,7 +689,7 @@ pub fn is_hard_continuation(s: &str) -> bool {
     if is_rust_frame(t) {
         return true;
     }
-    if is_go_func_line(t.trim()) {
+    if t.len() <= 512 && is_go_func_line(t.trim_end()) {
         return true;
     }
     let indented = s.starts_with([' ', '\t']);

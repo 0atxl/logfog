@@ -187,8 +187,9 @@ impl Engine {
             let meta =
                 std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
             let inode = file_inode(&meta);
-            let data = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-            (FileBytes::Buf(data), inode)
+            let disk =
+                FileBytes::open_disk(path).with_context(|| format!("open {}", path.display()))?;
+            (disk, inode)
         } else {
             let meta =
                 std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
@@ -280,7 +281,7 @@ impl Engine {
                 has_ansi: false,
             };
         }
-        let has_ansi = chunk.contains(&0x1b);
+        let has_ansi = memchr::memchr(0x1b, chunk).is_some();
         let (groups, new_upto) = parser::extract_groups(chunk, 0, streaming);
         let consumed = usize::try_from(new_upto).unwrap_or(0).min(chunk.len());
         let tagged = memchr::memmem::find(chunk, b"@@@LOGFOG-STREAM ").is_some();
@@ -327,7 +328,7 @@ impl Engine {
                 event_ts,
             });
         }
-        let newlines = chunk[..consumed].iter().filter(|b| **b == b'\n').count() as u32;
+        let newlines = memchr::memchr_iter(b'\n', &chunk[..consumed]).count() as u32;
         PreparedLines {
             events,
             consumed,
@@ -464,17 +465,35 @@ impl Engine {
         };
         let rotated = cur_inode.zip(inode).is_some_and(|(a, b)| a != b) || disk_len < cur_len;
         if rotated {
-            let data = std::fs::read(path).unwrap_or_default();
             let mut origin = origin;
             origin.name = format!("{}#rotated", origin.name.trim_end_matches("#rotated"));
-            let id = self.ingest_live_bytes(origin, data)?;
-            let f = self.index.file_mut(id);
-            f.path = Some(path.to_path_buf());
-            f.inode = inode;
-            return Ok(self.index.file_event_ids(id));
+            let disk = FileBytes::open_disk(path)?;
+            let id = self.index.add_file(IndexedFile {
+                origin,
+                bytes: disk,
+                path: Some(path.to_path_buf()),
+                inode,
+                indexed_upto: 0,
+                next_line: 1,
+                last_ts_ns: 0,
+                live: true,
+                has_ansi: false,
+                min_retained_offset: 0,
+                initial_min_retained_offset: 0,
+                origin_overrides: 0,
+                block_seqs: VecDeque::new(),
+            });
+            let mut ids = self.consume(id, true);
+            ids.extend(self.flush_if_stale(id)?);
+            return Ok(ids);
         }
         if disk_len == cur_len {
             return self.flush_if_stale(file_id);
+        }
+        if self.index.file_mut(file_id).bytes.set_disk_len(disk_len) {
+            let mut ids = self.consume(file_id, true);
+            ids.extend(self.flush_if_stale(file_id)?);
+            return Ok(ids);
         }
         let mut fh = File::open(path)?;
         fh.seek(SeekFrom::Start(cur_len))?;
@@ -483,6 +502,11 @@ impl Engine {
         let mut ids = self.append_bytes(file_id, &extra, true);
         ids.extend(self.flush_if_stale(file_id)?);
         Ok(ids)
+    }
+
+    /// True if any followed file currently holds an unfinished trailing stack frame or partial line.
+    pub fn has_held_tail(&self) -> bool {
+        !self.hold_since.is_empty()
     }
 
     fn flush_if_stale(&mut self, file_id: u32) -> Result<Vec<u32>> {
@@ -533,6 +557,9 @@ impl Engine {
         while pos < total {
             let (end, at_end) = self.chunk_end(file_id, pos, total);
             let chunk = self.index.file(file_id).bytes.read_range(pos, end);
+            if !self.index.file(file_id).has_ansi && memchr::memchr(0x1b, &chunk).is_some() {
+                self.index.file_mut(file_id).has_ansi = true;
+            }
             let hold_tail = !at_end || streaming;
             let (groups, new_upto) = parser::extract_groups(&chunk, pos, hold_tail);
             let tagged = memchr::memmem::find(chunk.as_slice(), b"@@@LOGFOG-STREAM ").is_some();
@@ -590,7 +617,7 @@ impl Engine {
             if tagged && scanned < committed {
                 note_stream(&chunk, &mut scanned, committed, &mut marker_state);
             }
-            let newlines = chunk[..committed].iter().filter(|b| **b == b'\n').count() as u32;
+            let newlines = memchr::memchr_iter(b'\n', &chunk[..committed]).count() as u32;
             next_line = next_line.saturating_add(newlines);
             pos = new_upto;
             if hold_tail && at_end {

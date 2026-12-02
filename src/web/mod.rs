@@ -71,7 +71,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/trace", get(trace))
         .route("/api/stream", get(stream))
         .route("/api/bookmarks", get(list_bookmarks).post(add_bookmark))
-        .route("/api/bookmarks/:id", axum::routing::delete(delete_bookmark))
+        .route(
+            "/api/bookmarks/{id}",
+            axum::routing::delete(delete_bookmark),
+        )
         .route("/api/views", get(list_views).post(add_view))
         .route("/api/markdown", get(markdown))
         .layer(middleware::from_fn_with_state(state.clone(), gate))
