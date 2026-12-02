@@ -70,6 +70,7 @@ async fn heavy_hitter_ranks_first_in_api_facets_and_summary_json() {
         token: "test-token".into(),
         port: 7474,
         redact_markdown: true,
+        enable_mcp: false,
     };
     let app = router(state);
 
@@ -170,6 +171,7 @@ async fn summary_facets_redacts_secrets_while_browser_api_stays_raw() {
         token: "test-token".into(),
         port: 7474,
         redact_markdown: true,
+        enable_mcp: false,
     });
     let api = get_facets(&app, "/api/facets").await;
     assert!(api.to_string().contains(&secret), "{api}");

@@ -41,6 +41,7 @@ pub struct AppState {
     pub token: String,
     pub port: u16,
     pub redact_markdown: bool,
+    pub enable_mcp: bool,
 }
 
 pub struct ServeOpts {
@@ -54,10 +55,11 @@ pub struct ServeOpts {
     pub journald: Vec<String>,
     pub remote_lines: usize,
     pub redact_markdown: bool,
+    pub enable_mcp: bool,
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let mut app = Router::new()
         .route("/", get(index_html))
         .route("/app.js", get(app_js))
         .route("/app.css", get(app_css))
@@ -76,8 +78,13 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(delete_bookmark),
         )
         .route("/api/views", get(list_views).post(add_view))
-        .route("/api/markdown", get(markdown))
-        .layer(middleware::from_fn_with_state(state.clone(), gate))
+        .route("/api/markdown", get(markdown));
+    if state.enable_mcp {
+        let mcp_svc =
+            crate::mcp::http_service(state.engine.clone(), state.redact_markdown, state.port);
+        app = app.nest_service("/mcp", mcp_svc);
+    }
+    app.layer(middleware::from_fn_with_state(state.clone(), gate))
         .with_state(state)
 }
 
@@ -164,9 +171,15 @@ pub async fn serve(engine: Engine, opts: ServeOpts) -> Result<()> {
         token: token.clone(),
         port: addr.port(),
         redact_markdown: opts.redact_markdown,
+        enable_mcp: opts.enable_mcp,
     };
     let app = router(state);
     eprintln!("LogFog explorer at http://{addr}/?token={token}");
+    if opts.enable_mcp {
+        eprintln!(
+            "LogFog MCP (Streamable HTTP) at http://{addr}/mcp (header: x-logfog-token: {token})"
+        );
+    }
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -519,6 +532,18 @@ fn token_from(req: &Request<axum::body::Body>) -> Option<String> {
         .and_then(|v| v.to_str().ok())
     {
         return Some(value.to_string());
+    }
+    if let Some(auth) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(bearer) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        {
+            return Some(bearer.trim().to_string());
+        }
     }
     if let Some(cookie) = req
         .headers()

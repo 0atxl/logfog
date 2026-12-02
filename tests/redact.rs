@@ -383,6 +383,7 @@ async fn browser_shows_raw_rows_while_copy_as_markdown_redacts() {
         token: "tok".into(),
         port: 7474,
         redact_markdown: true,
+        enable_mcp: false,
     };
     let app = router(state);
 

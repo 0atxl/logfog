@@ -38,7 +38,7 @@ enum Command {
     /// ±N context lines and folded stack around one event.
     Context(ContextArgs),
     /// Open the loopback browser explorer.
-    Ui(Common),
+    Ui(UiArgs),
     /// Full-screen terminal view.
     Tui(Common),
     /// JSON-RPC MCP server on stdio.
@@ -104,6 +104,15 @@ struct SummaryArgs {
     /// Include Space-Saving heavy-hitter top facets (`top_facets` in `--json`).
     #[arg(long)]
     facets: bool,
+}
+
+#[derive(Args, Debug)]
+struct UiArgs {
+    #[command(flatten)]
+    common: Common,
+    /// Also expose loopback Streamable HTTP MCP at `/mcp` behind the same Host/Origin/token gate.
+    #[arg(long)]
+    mcp: bool,
 }
 
 #[derive(Args, Debug)]
@@ -238,7 +247,7 @@ pub fn run() -> Result<()> {
         Command::Query(args) => cmd_query(args),
         Command::Trace(args) => cmd_trace(args),
         Command::Context(args) => cmd_context(args),
-        Command::Ui(common) => cmd_ui(common),
+        Command::Ui(args) => cmd_ui(args),
         Command::Tui(common) => cmd_tui(common),
         Command::Mcp(common) => cmd_mcp(common),
         Command::Markdown(args) => cmd_markdown(args),
@@ -542,7 +551,9 @@ fn cmd_trace(args: TraceArgs) -> Result<()> {
     Ok(())
 }
 
-fn cmd_ui(common: Common) -> Result<()> {
+fn cmd_ui(args: UiArgs) -> Result<()> {
+    let enable_mcp = args.mcp;
+    let common = args.common;
     let follow_stdin = stdin_wanted(&common) && !std::io::stdin().is_terminal();
     let follow_files = if common.follow {
         engine::followed_paths(&common.paths)?
@@ -602,6 +613,7 @@ fn cmd_ui(common: Common) -> Result<()> {
         },
         remote_lines: common.remote_lines,
         redact_markdown: crate::redact::redaction_enabled(common.no_redact),
+        enable_mcp,
     };
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(web::serve(engine, opts))

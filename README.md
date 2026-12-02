@@ -61,6 +61,9 @@ logfog tui app.log
 
 # MCP server on stdio
 logfog mcp /var/log/app/app.log
+
+# One process serving both the loopback browser explorer and stateless Streamable HTTP MCP at /mcp
+logfog ui --mcp /var/log/app/app.log
 ```
 
 ### More sources
@@ -181,7 +184,7 @@ Tools, all read-only (`readOnlyHint: true`, `openWorldHint: false`), each advert
 | `logfog_context` | Default 2000 tokens (`id`, or `file_id` + `line`/`offset`, `lines`, `token_budget`): ±N lines and folded stack. |
 | `logfog_markdown` | Default 2000 tokens (`id`, `lines`, `token_budget`): Markdown packet with stack, ±N context lines, and correlated trace. |
 
-The server speaks newline-delimited JSON-RPC 2.0 on stdio, supporting both modern MCP `2026-07-28` (`server/discover` and per-request `_meta`) and legacy `initialize` clients (`2025-11-25`, `2025-06-18`, `2024-11-05`). Tool results carry `_meta.estimated_tokens` and `_meta.redactions`, and tool failures return `isError: true` results rather than protocol errors.
+The server speaks newline-delimited JSON-RPC 2.0 on stdio, supporting both modern MCP `2026-07-28` (`server/discover` and per-request `_meta`) and legacy `initialize` clients (`2025-11-25`, `2025-06-18`, `2024-11-05`). Pass `--mcp` to `logfog ui` (`logfog ui --mcp ...`) to also serve stateless Streamable HTTP MCP at `http://127.0.0.1:<port>/mcp` from the same live index behind the existing Host/Origin/token gate (`x-logfog-token: <token>` or `Authorization: Bearer <token>`). Tool results carry `_meta.estimated_tokens` and `_meta.redactions`, and tool failures return `isError: true` results rather than protocol errors.
 
 ### Client configs
 

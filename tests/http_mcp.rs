@@ -34,6 +34,7 @@ fn app() -> (tempfile::TempDir, axum::Router) {
         token: "test-token".into(),
         port: 7474,
         redact_markdown: true,
+        enable_mcp: false,
     };
     (dir, router(state))
 }
@@ -412,4 +413,167 @@ async fn mcp_modern_2026_07_28_round_trip() {
 
     drop(client_tx);
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn streamable_http_mcp_respects_flag_and_gate_and_serves_live_tools() {
+    // 1. Disabled by default (`enable_mcp: false`): `/mcp` is not mounted (404).
+    let (_dir_off, app_off) = app();
+    let res_off = app_off
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "127.0.0.1:7474")
+                .header("x-logfog-token", "test-token")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_off.status(), StatusCode::NOT_FOUND);
+
+    // 2. Enabled (`enable_mcp: true`): behind the same Host/Origin/token gate.
+    let mut engine = Engine::new();
+    engine.ingest_path(&fixture("demo.log"), false).unwrap();
+    let dir = tempdir().unwrap();
+    let session = SessionStore::open(&dir.path().join("session.sqlite")).unwrap();
+    let (tx, _rx) = broadcast::channel(16);
+    let app = router(AppState {
+        engine: shared_engine(engine),
+        session: Arc::new(session),
+        tx,
+        token: "http-mcp-token".into(),
+        port: 7474,
+        redact_markdown: true,
+        enable_mcp: true,
+    });
+
+    let discover_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "server/discover",
+        "params": { "_meta": modern_meta("2026-07-28") }
+    })
+    .to_string();
+
+    // Foreign Host -> 403.
+    let bad_host = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "evil.example:7474")
+                .header("x-logfog-token", "http-mcp-token")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(Body::from(discover_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+
+    // Foreign Origin -> 403.
+    let bad_origin = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "127.0.0.1:7474")
+                .header("origin", "https://evil.example")
+                .header("x-logfog-token", "http-mcp-token")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(Body::from(discover_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+    // Missing token -> 401.
+    let no_token = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "127.0.0.1:7474")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(Body::from(discover_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_token.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid `x-logfog-token`: `server/discover` succeeds statelessly.
+    let disc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "127.0.0.1:7474")
+                .header("x-logfog-token", "http-mcp-token")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "server/discover")
+                .body(Body::from(discover_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disc.status(), StatusCode::OK);
+    let disc_bytes = disc.into_body().collect().await.unwrap().to_bytes();
+    let disc_json: Value = serde_json::from_slice(&disc_bytes).unwrap();
+    assert_eq!(disc_json["result"]["resultType"], "complete", "{disc_json}");
+    assert_eq!(
+        disc_json["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "logfog",
+        "{disc_json}"
+    );
+
+    // Valid `Authorization: Bearer` header: `tools/call` on `logfog_summary` returns live data.
+    let call_body = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "_meta": modern_meta("2026-07-28"),
+            "name": "logfog_summary",
+            "arguments": {}
+        }
+    })
+    .to_string();
+    let summary = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "127.0.0.1:7474")
+                .header("authorization", "Bearer http-mcp-token")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "tools/call")
+                .header("mcp-name", "logfog_summary")
+                .body(Body::from(call_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.status(), StatusCode::OK);
+    let sum_bytes = summary.into_body().collect().await.unwrap().to_bytes();
+    let sum_json: Value = serde_json::from_slice(&sum_bytes).unwrap();
+    assert_eq!(sum_json["result"]["structuredContent"]["total"], 242);
+    assert_eq!(sum_json["result"]["structuredContent"]["schema_version"], 1);
 }

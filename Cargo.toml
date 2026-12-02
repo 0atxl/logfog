@@ -34,7 +34,7 @@ memmap2 = "0.9"
 notify = "9"
 parking_lot = "0.12"
 regex = "1"
-rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io"] }
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 rust-embed = "8"
 schemars = "1"

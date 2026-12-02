@@ -284,6 +284,7 @@ async fn live_ingest_throughput_stays_within_10pct_under_10_concurrent_queries()
                 token: "bench-tok".into(),
                 port: 7474,
                 redact_markdown: true,
+                enable_mcp: false,
             });
 
             let stop = Arc::new(AtomicBool::new(false));

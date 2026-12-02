@@ -133,6 +133,27 @@ jobs:
               ;;
           esac
 
+          # Also verify optional loopback Streamable HTTP MCP (`logfog ui --mcp`).
+          HTTP_ERR=$(mktemp)
+          target/debug/logfog ui --mcp --port 0 tests/fixtures/demo.log 2>"$HTTP_ERR" &
+          UI_PID=$!
+          trap 'kill $UI_PID 2>/dev/null || true; rm -f "$HTTP_ERR"' EXIT
+          for _ in $(seq 1 50); do
+            if grep -q 'LogFog MCP (Streamable HTTP)' "$HTTP_ERR"; then
+              break
+            fi
+            sleep 0.1
+          done
+          MCP_URL=$(sed -n 's/.*at \(http:\/\/[^ ]*\/mcp\).*/\1/p' "$HTTP_ERR")
+          TOKEN=$(sed -n 's/.*x-logfog-token: \([^)]*\)).*/\1/p' "$HTTP_ERR")
+          HTTP_LIST=$($INSPECTOR --transport http --header "x-logfog-token: $TOKEN" --method tools/list --strict "$MCP_URL")
+          node -e '
+            const data = JSON.parse(process.argv[1]);
+            if (data.tools.length !== 6) throw new Error("expected 6 HTTP MCP tools");
+          ' "$HTTP_LIST"
+          HTTP_SUMMARY=$($INSPECTOR --transport http --header "x-logfog-token: $TOKEN" --method tools/call --tool-name logfog_summary "$MCP_URL")
+          check_ok "$HTTP_SUMMARY" "events 242"
+
   msrv:
     runs-on: ubuntu-latest
     steps:

@@ -20,6 +20,8 @@ use rmcp::model::{
     PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer, ServerInitializeError};
+use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData as McpError, ServerHandler};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -127,6 +129,33 @@ pub async fn serve_async(engine: SharedEngine) -> Result<()> {
 /// Serve MCP over stdio with explicit secret redaction setting.
 pub async fn serve_async_with_redact(engine: SharedEngine, redact: bool) -> Result<()> {
     serve_io_with_redact(engine, rmcp::transport::stdio(), redact).await
+}
+
+/// Build a stateless Streamable HTTP MCP Tower service (`2026-07-28` + legacy JSON-RPC)
+/// bound to the given loopback port and sharing `engine` with the browser explorer.
+pub fn http_service(
+    engine: SharedEngine,
+    redact: bool,
+    port: u16,
+) -> StreamableHttpService<LogFogMcp, NeverSessionManager> {
+    let mut cfg = StreamableHttpServerConfig::default();
+    cfg.legacy_session_mode = false;
+    cfg.json_response = true;
+    cfg.allowed_hosts = vec![
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ];
+    cfg.allowed_origins = vec![
+        format!("http://127.0.0.1:{port}"),
+        format!("http://localhost:{port}"),
+        format!("http://[::1]:{port}"),
+    ];
+    StreamableHttpService::new(
+        move || Ok(LogFogMcp::with_redact(engine.clone(), redact)),
+        Arc::new(NeverSessionManager::default()),
+        cfg,
+    )
 }
 
 /// Serve MCP over any async reader/writer pair (used by stdio and tests).
