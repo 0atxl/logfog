@@ -297,6 +297,8 @@ pub(crate) enum DecodedVal {
     Int(i64),
     Float(f64),
     Bool(bool),
+    /// Lossless UTC RFC3339 timestamp string reconstructed from `event_ts_ns` (modes 4..=7).
+    EventTsStr(i64, u8),
 }
 
 impl PackedVal {
@@ -308,6 +310,15 @@ impl PackedVal {
     pub fn local_str(lid: u32) -> Self {
         debug_assert!(lid <= PAYLOAD_MASK);
         Self((TAG_LOCAL_STR << TAG_SHIFT) | (lid & PAYLOAD_MASK))
+    }
+
+    #[inline]
+    pub fn local_str_id(self) -> Option<u32> {
+        if (self.0 >> TAG_SHIFT) == TAG_LOCAL_STR {
+            Some(self.0 & PAYLOAD_MASK)
+        } else {
+            None
+        }
     }
 
     pub fn small_int(n: i64) -> Option<Self> {
@@ -439,6 +450,7 @@ impl PackedVal16 {
                 wide_nums.push(f.to_bits());
                 Some(Self(((TAG_MISC as u16) << TAG16_SHIFT) | payload))
             }
+            DecodedVal::EventTsStr(_, _) => None,
         }
     }
 
@@ -532,6 +544,15 @@ impl LocalStrArena {
             Self::Open { buf, ends } => slice_from_ends_u32(buf, ends, i),
             Self::Sealed16 { buf, ends } => slice_from_ends_u16(buf, ends, i),
             Self::Sealed32 { buf, ends } => slice_from_ends_u32(buf, ends, i),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Open { ends, .. } => ends.len(),
+            Self::Sealed16 { ends, .. } => ends.len(),
+            Self::Sealed32 { ends, .. } => ends.len(),
         }
     }
 
@@ -756,7 +777,6 @@ impl FacetStorage {
             *self = prev;
             return;
         };
-        local_strs.seal();
         let num_events = ranges.len().saturating_sub(1);
 
         // 1. Identify facets present with the exact same (key, decoded value) on every event.
@@ -794,6 +814,7 @@ impl FacetStorage {
                             common_w.push(f.to_bits());
                             PackedVal::wide_float(idx)
                         }
+                        DecodedVal::EventTsStr(_, _) => continue,
                     };
                     common_k.push(ck);
                     common_v.push(packed);
@@ -801,7 +822,8 @@ impl FacetStorage {
             }
         }
 
-        // 1b. Detect a per-event timestamp facet matching every event's `ts_ns` (ms/sec/ns).
+        // 1b. Detect a per-event timestamp facet matching every event's `ts_ns` (numeric epoch
+        //     ms/sec/ns OR UTC RFC3339 string `Z` / `.mmmZ` / `.uuuuuuZ` / `.nnnnnnnnnZ`).
         let mut common_ts: Option<(u16, u8)> = None;
         if num_events >= 2 {
             let s0 = ranges[0] as usize;
@@ -813,91 +835,130 @@ impl FacetStorage {
                     if common_k.contains(&ck) {
                         continue;
                     }
-                    if let DecodedVal::Int(n0) = vals[i].decode(&wide_nums) {
-                        let mode = event_ts_mode(ts0, n0);
-                        if mode == 0 {
-                            continue;
+                    let mode = match vals[i].decode(&wide_nums) {
+                        DecodedVal::Int(n0) => event_ts_mode(ts0, n0),
+                        DecodedVal::LocalStr(lid0) => event_ts_str_mode(ts0, local_strs.get(lid0)),
+                        _ => 0,
+                    };
+                    if mode == 0 {
+                        continue;
+                    }
+                    let all_match = (1..num_events).all(|slot| {
+                        let ts = base_ts_ns.saturating_add(entries.ts_delta_ns(slot).unwrap_or(0));
+                        if ts <= 0 {
+                            return false;
                         }
-                        let all_match = (1..num_events).all(|slot| {
-                            let ts =
-                                base_ts_ns.saturating_add(entries.ts_delta_ns(slot).unwrap_or(0));
-                            if ts <= 0 {
-                                return false;
-                            }
-                            let a = ranges[slot] as usize;
-                            let b = ranges[slot + 1] as usize;
-                            (a..b).any(|j| {
-                                keys[j] == ck
-                                    && matches!(
-                                        vals[j].decode(&wide_nums),
-                                        DecodedVal::Int(n) if event_ts_matches(ts, n, mode)
-                                    )
-                            })
-                        });
-                        if all_match {
-                            common_ts = Some((ck, mode));
-                            break;
-                        }
+                        let a = ranges[slot] as usize;
+                        let b = ranges[slot + 1] as usize;
+                        (a..b).any(|j| {
+                            keys[j] == ck
+                                && match vals[j].decode(&wide_nums) {
+                                    DecodedVal::Int(n) => event_ts_matches(ts, n, mode),
+                                    DecodedVal::LocalStr(lid) => {
+                                        event_ts_str_matches(ts, local_strs.get(lid), mode)
+                                    }
+                                    _ => false,
+                                }
+                        })
+                    });
+                    if all_match {
+                        common_ts = Some((ck, mode));
+                        break;
                     }
                 }
             }
         }
 
         // 2. Filter out hoisted common pairs and `common_ts` from per-event storage.
-        let (rem_keys, rem_vals, rem_ranges, rem_wide) = if common_k.is_empty()
-            && common_ts.is_none()
-        {
-            (keys, vals, ranges, wide_nums)
-        } else {
-            let hoisted_per_row = common_k.len() + usize::from(common_ts.is_some());
-            let mut rk =
-                Vec::with_capacity(keys.len().saturating_sub(hoisted_per_row * num_events));
-            let mut rv = Vec::with_capacity(rk.capacity());
-            let mut rr = Vec::with_capacity(num_events + 1);
-            let mut rw: Vec<u64> = Vec::new();
-            rr.push(0u32);
-            for slot in 0..num_events {
-                let a = ranges[slot] as usize;
-                let b = ranges[slot + 1] as usize;
-                let ts = base_ts_ns.saturating_add(entries.ts_delta_ns(slot).unwrap_or(0));
-                for i in a..b {
-                    let k = keys[i];
-                    let decoded = vals[i].decode(&wide_nums);
-                    let is_common_ts = common_ts.is_some_and(|(tk, mode)| {
+        let (rem_keys, mut rem_vals, rem_ranges, rem_wide) =
+            if common_k.is_empty() && common_ts.is_none() {
+                (keys, vals, ranges, wide_nums)
+            } else {
+                let hoisted_per_row = common_k.len() + usize::from(common_ts.is_some());
+                let mut rk =
+                    Vec::with_capacity(keys.len().saturating_sub(hoisted_per_row * num_events));
+                let mut rv = Vec::with_capacity(rk.capacity());
+                let mut rr = Vec::with_capacity(num_events + 1);
+                let mut rw: Vec<u64> = Vec::new();
+                rr.push(0u32);
+                for slot in 0..num_events {
+                    let a = ranges[slot] as usize;
+                    let b = ranges[slot + 1] as usize;
+                    let ts = base_ts_ns.saturating_add(entries.ts_delta_ns(slot).unwrap_or(0));
+                    for i in a..b {
+                        let k = keys[i];
+                        let decoded = vals[i].decode(&wide_nums);
+                        let is_common_ts = common_ts.is_some_and(|(tk, mode)| {
                             tk == k
-                                && matches!(decoded, DecodedVal::Int(n) if event_ts_matches(ts, n, mode))
+                                && match decoded {
+                                    DecodedVal::Int(n) => event_ts_matches(ts, n, mode),
+                                    DecodedVal::LocalStr(lid) => {
+                                        event_ts_str_matches(ts, local_strs.get(lid), mode)
+                                    }
+                                    _ => false,
+                                }
                         });
-                    if is_common_ts {
-                        continue;
-                    }
-                    let is_common = common_k.iter().enumerate().any(|(ci, &ck)| {
-                        ck == k && decoded_eq(common_v[ci].decode(&common_w), decoded)
-                    });
-                    if is_common {
-                        continue;
-                    }
-                    let packed = match decoded {
-                        DecodedVal::GlobalStr(sid) => PackedVal::global_str(sid),
-                        DecodedVal::LocalStr(lid) => PackedVal::local_str(lid),
-                        DecodedVal::Bool(b) => PackedVal::bool_val(b),
-                        DecodedVal::Int(n) => PackedVal::small_int(n).unwrap_or_else(|| {
-                            let idx = rw.len() as u32;
-                            rw.push(n as u64);
-                            PackedVal::wide_int(idx)
-                        }),
-                        DecodedVal::Float(f) => {
-                            let idx = rw.len() as u32;
-                            rw.push(f.to_bits());
-                            PackedVal::wide_float(idx)
+                        if is_common_ts {
+                            continue;
                         }
-                    };
-                    rk.push(k);
-                    rv.push(packed);
+                        let is_common = common_k.iter().enumerate().any(|(ci, &ck)| {
+                            ck == k && decoded_eq(common_v[ci].decode(&common_w), decoded)
+                        });
+                        if is_common {
+                            continue;
+                        }
+                        let packed = match decoded {
+                            DecodedVal::GlobalStr(sid) => PackedVal::global_str(sid),
+                            DecodedVal::LocalStr(lid) => PackedVal::local_str(lid),
+                            DecodedVal::Bool(b) => PackedVal::bool_val(b),
+                            DecodedVal::Int(n) => PackedVal::small_int(n).unwrap_or_else(|| {
+                                let idx = rw.len() as u32;
+                                rw.push(n as u64);
+                                PackedVal::wide_int(idx)
+                            }),
+                            DecodedVal::Float(f) => {
+                                let idx = rw.len() as u32;
+                                rw.push(f.to_bits());
+                                PackedVal::wide_float(idx)
+                            }
+                            DecodedVal::EventTsStr(_, _) => continue,
+                        };
+                        rk.push(k);
+                        rv.push(packed);
+                    }
+                    rr.push(rk.len() as u32);
                 }
-                rr.push(rk.len() as u32);
+                (rk, rv, rr, rw)
+            };
+
+        // 2b. When `common_ts` hoisted RFC3339 strings out of `local_strs`, drop unreferenced
+        //     timestamp bytes by rebuilding `local_strs` for only remaining `LocalStr` references.
+        if common_ts.is_some_and(|(_, mode)| mode >= 4) {
+            let mut new_arena = LocalStrArena::Empty;
+            let mut remap = vec![u32::MAX; local_strs.len()];
+            let mut remap_val = |pv: &mut PackedVal| {
+                if let Some(old_lid) = pv.local_str_id() {
+                    let idx = old_lid as usize;
+                    let new_lid = if let Some(slot) = remap.get_mut(idx) {
+                        if *slot == u32::MAX {
+                            *slot = new_arena.push(local_strs.get(old_lid));
+                        }
+                        *slot
+                    } else {
+                        new_arena.push(local_strs.get(old_lid))
+                    };
+                    *pv = PackedVal::local_str(new_lid);
+                }
+            };
+            for pv in &mut common_v {
+                remap_val(pv);
             }
-            (rk, rv, rr, rw)
-        };
+            for pv in &mut rem_vals {
+                remap_val(pv);
+            }
+            local_strs = new_arena;
+        }
+        local_strs.seal();
 
         // 3. Try 2-byte `PackedVal16` encoding (with EventTs* and per-block int_base deltas).
         let (compact_vals, final_wide) = if rem_vals.is_empty() {
@@ -980,7 +1041,7 @@ impl FacetStorage {
                     f(common_keys.get(i), common_vals[i].decode(common_wide));
                 }
                 if let Some((tkid, mode)) = *common_ts {
-                    f(tkid, DecodedVal::Int(event_ts_from_mode(event_ts_ns, mode)));
+                    f(tkid, event_ts_decoded(event_ts_ns, mode));
                 }
                 let Some((a, b)) = ranges.range(slot) else {
                     return;
@@ -1042,7 +1103,7 @@ impl FacetStorage {
                 for slot in 0..n {
                     let ts = base_ts_ns.saturating_add(entries.ts_delta_ns(slot).unwrap_or(0));
                     if let Some((tkid, mode)) = *common_ts {
-                        f(tkid, DecodedVal::Int(event_ts_from_mode(ts, mode)));
+                        f(tkid, event_ts_decoded(ts, mode));
                     }
                     let Some((a, b)) = ranges.range(slot) else {
                         continue;
@@ -1099,12 +1160,134 @@ fn event_ts_matches(ts_ns: i64, val: i64, mode: u8) -> bool {
     }
 }
 
-fn event_ts_from_mode(ts_ns: i64, mode: u8) -> i64 {
-    match mode {
-        1 => ts_ns / 1_000_000,
-        2 => ts_ns / 1_000_000_000,
-        _ => ts_ns,
+fn event_ts_str_mode(ts_ns: i64, s: &str) -> u8 {
+    if ts_ns <= 0 || !s.ends_with('Z') {
+        return 0;
     }
+    let mode = match s.len() {
+        20 if ts_ns % 1_000_000_000 == 0 => 4,
+        24 if ts_ns % 1_000_000 == 0 => 5,
+        27 if ts_ns % 1_000 == 0 => 6,
+        30 => 7,
+        _ => return 0,
+    };
+    let mut buf = [0u8; 32];
+    if format_event_ts_utc(ts_ns, mode, &mut buf) == s {
+        mode
+    } else {
+        0
+    }
+}
+
+fn event_ts_str_matches(ts_ns: i64, s: &str, mode: u8) -> bool {
+    if mode < 4 || ts_ns <= 0 {
+        return false;
+    }
+    let expected_len = match mode {
+        4 => 20,
+        5 => 24,
+        6 => 27,
+        7 => 30,
+        _ => return false,
+    };
+    if s.len() != expected_len {
+        return false;
+    }
+    let mut buf = [0u8; 32];
+    format_event_ts_utc(ts_ns, mode, &mut buf) == s
+}
+
+fn event_ts_decoded(ts_ns: i64, mode: u8) -> DecodedVal {
+    match mode {
+        1 => DecodedVal::Int(ts_ns / 1_000_000),
+        2 => DecodedVal::Int(ts_ns / 1_000_000_000),
+        3 => DecodedVal::Int(ts_ns),
+        4..=7 => DecodedVal::EventTsStr(ts_ns, mode),
+        _ => DecodedVal::Int(ts_ns),
+    }
+}
+
+/// Zero-allocation UTC RFC3339 formatter for `common_ts` string modes (`4` = `Z`, `5` = `.mmmZ`,
+/// `6` = `.uuuuuuZ`, `7` = `.nnnnnnnnnZ`). Uses Howard Hinnant's civil-from-days algorithm.
+pub(crate) fn format_event_ts_utc(ts_ns: i64, mode: u8, buf: &mut [u8; 32]) -> &str {
+    let secs = ts_ns.div_euclid(1_000_000_000);
+    let sub = ts_ns.rem_euclid(1_000_000_000) as u32;
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400) as u32;
+    let hour = tod / 3_600;
+    let min = (tod % 3_600) / 60;
+    let sec = tod % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = if month <= 2 { y + 1 } else { y };
+    if !(0..=9999).contains(&year) {
+        return "";
+    }
+    let y4 = year as u32;
+    buf[0] = b'0' + (y4 / 1000) as u8;
+    buf[1] = b'0' + ((y4 / 100) % 10) as u8;
+    buf[2] = b'0' + ((y4 / 10) % 10) as u8;
+    buf[3] = b'0' + (y4 % 10) as u8;
+    buf[4] = b'-';
+    buf[5] = b'0' + (month / 10) as u8;
+    buf[6] = b'0' + (month % 10) as u8;
+    buf[7] = b'-';
+    buf[8] = b'0' + (day / 10) as u8;
+    buf[9] = b'0' + (day % 10) as u8;
+    buf[10] = b'T';
+    buf[11] = b'0' + (hour / 10) as u8;
+    buf[12] = b'0' + (hour % 10) as u8;
+    buf[13] = b':';
+    buf[14] = b'0' + (min / 10) as u8;
+    buf[15] = b'0' + (min % 10) as u8;
+    buf[16] = b':';
+    buf[17] = b'0' + (sec / 10) as u8;
+    buf[18] = b'0' + (sec % 10) as u8;
+    let len = match mode {
+        4 => {
+            buf[19] = b'Z';
+            20
+        }
+        5 => {
+            let ms = sub / 1_000_000;
+            buf[19] = b'.';
+            buf[20] = b'0' + (ms / 100) as u8;
+            buf[21] = b'0' + ((ms / 10) % 10) as u8;
+            buf[22] = b'0' + (ms % 10) as u8;
+            buf[23] = b'Z';
+            24
+        }
+        6 => {
+            let mut us = sub / 1_000;
+            buf[19] = b'.';
+            for i in (20..26).rev() {
+                buf[i] = b'0' + (us % 10) as u8;
+                us /= 10;
+            }
+            buf[26] = b'Z';
+            27
+        }
+        7 => {
+            let mut ns = sub;
+            buf[19] = b'.';
+            for i in (20..29).rev() {
+                buf[i] = b'0' + (ns % 10) as u8;
+                ns /= 10;
+            }
+            buf[29] = b'Z';
+            30
+        }
+        _ => return "",
+    };
+    std::str::from_utf8(&buf[..len]).unwrap_or("")
 }
 
 fn decoded_eq(a: DecodedVal, b: DecodedVal) -> bool {
@@ -1495,5 +1678,67 @@ mod tests {
 
         cmap.prune_hash_range(hash_str64("tr-2"), 26, 35);
         assert!(cmap.candidates("tr-2").is_empty());
+    }
+
+    #[test]
+    fn common_ts_hoists_rfc3339_string_timestamps_and_reclaims_local_arena() {
+        let mut buf = [0u8; 32];
+        let leap = crate::timeutil::parse_time_str("2024-02-29T23:59:59.987654321Z").unwrap();
+        assert_eq!(
+            format_event_ts_utc(leap, 7, &mut buf),
+            "2024-02-29T23:59:59.987654321Z"
+        );
+        let base_ts_ns = crate::timeutil::parse_time_str("2026-11-15T12:00:00Z").unwrap();
+        let mut entries = BlockEntries::new_open(4);
+        let mut storage = FacetStorage::new_open();
+        for slot in 0..4i64 {
+            entries.push(Packed {
+                ts_delta_ns: slot * 1_000_000_000,
+                offset_delta: (slot as u32) * 80,
+                byte_len: 80,
+                line_delta: slot as u32,
+                template_id: 0,
+                span_lines: 1,
+                level: 2,
+                flags: 0,
+            });
+            let ts_str = format!("2026-11-15T12:00:0{slot}Z");
+            let lid_ts = storage.push_local_str(&ts_str);
+            let lid_tr = storage.push_local_str(&format!("tr-{slot}"));
+            storage.push_event_facets(&[
+                (1, PackedVal::local_str(lid_ts)),
+                (2, PackedVal::local_str(lid_tr)),
+            ]);
+        }
+        storage.seal(base_ts_ns, &entries);
+        match &storage {
+            FacetStorage::Sealed {
+                common_ts,
+                local_strs,
+                ..
+            } => {
+                assert_eq!(*common_ts, Some((1, 4)));
+                // Timestamp strings were reclaimed; only the 4 trace ids remain in `local_strs`.
+                assert_eq!(local_strs.len(), 4);
+            }
+            _ => panic!("expected Sealed"),
+        }
+        for slot in 0..4usize {
+            let ts = base_ts_ns + (slot as i64) * 1_000_000_000;
+            let mut got_ts = String::new();
+            let mut got_tr = String::new();
+            storage.visit_slot(slot, ts, |k, v| match (k, v) {
+                (1, DecodedVal::EventTsStr(t, m)) => {
+                    let mut b = [0u8; 32];
+                    got_ts = format_event_ts_utc(t, m, &mut b).to_string();
+                }
+                (2, DecodedVal::LocalStr(lid)) => {
+                    got_tr = storage.local_str(lid).to_string();
+                }
+                other => panic!("unexpected: {other:?}"),
+            });
+            assert_eq!(got_ts, format!("2026-11-15T12:00:0{slot}Z"));
+            assert_eq!(got_tr, format!("tr-{slot}"));
+        }
     }
 }

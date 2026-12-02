@@ -12,8 +12,8 @@ pub mod posting;
 pub mod sketch;
 
 use crate::index::compact::{
-    hash_str64, BlockEntries, CorrelationMap, DecodedVal, FacetStorage, Packed, PackedVal,
-    FLAG_ELIDED_HOST, FLAG_ELIDED_SERVICE, FLAG_ELIDED_SOURCE, FLAG_TIME_PARSED,
+    format_event_ts_utc, hash_str64, BlockEntries, CorrelationMap, DecodedVal, FacetStorage,
+    Packed, PackedVal, FLAG_ELIDED_HOST, FLAG_ELIDED_SERVICE, FLAG_ELIDED_SOURCE, FLAG_TIME_PARSED,
 };
 use crate::index::posting::{BlockBitmap, FacetKeyVal, PostingIndex};
 use crate::index::sketch::SpaceSaving;
@@ -968,9 +968,10 @@ impl LogIndex {
                 continue;
             };
             let is_corr = is_correlation_key(k);
+            let is_ts_key = matches!(k.as_str(), "time" | "ts" | "timestamp" | "@timestamp" | "t");
             let (pv, fkv) = match v {
                 FacetValue::Str(s) => {
-                    if !is_corr {
+                    if !is_corr && !is_ts_key {
                         if let Some(sid) = self.intern.intern_capped(s, MAX_GLOBAL_INTERN) {
                             (
                                 PackedVal::global_str(sid),
@@ -1017,7 +1018,11 @@ impl LogIndex {
                 ),
                 FacetValue::Bool(b) => (PackedVal::bool_val(*b), Some(FacetKeyVal::Bool(*b))),
             };
-            let posting_kid = if is_corr { None } else { Some(kid) };
+            let posting_kid = if is_corr || is_ts_key {
+                None
+            } else {
+                Some(kid)
+            };
             out.push((kid, pv, posting_kid, fkv));
         }
         out
@@ -1116,13 +1121,21 @@ impl LogIndex {
         self.raw_slice(id).map(Cow::into_owned)
     }
 
-    fn resolve_decoded_ref<'a>(&'a self, block: &'a Block, val: DecodedVal) -> FacetRef<'a> {
+    fn resolve_decoded_ref<'a>(
+        &'a self,
+        block: &'a Block,
+        val: DecodedVal,
+        ts_buf: &'a mut [u8; 32],
+    ) -> FacetRef<'a> {
         match val {
             DecodedVal::GlobalStr(sid) => FacetRef::Str(self.intern.resolve(sid)),
             DecodedVal::LocalStr(lid) => FacetRef::Str(block.facets.local_str(lid)),
             DecodedVal::Int(n) => FacetRef::Int(n),
             DecodedVal::Float(f) => FacetRef::Float(f),
             DecodedVal::Bool(b) => FacetRef::Bool(b),
+            DecodedVal::EventTsStr(ts_ns, mode) => {
+                FacetRef::Str(format_event_ts_utc(ts_ns, mode, ts_buf))
+            }
         }
     }
 
@@ -1133,6 +1146,10 @@ impl LogIndex {
             DecodedVal::Int(n) => n.to_string(),
             DecodedVal::Float(f) => FacetValue::Float(f).display(),
             DecodedVal::Bool(b) => if b { "true" } else { "false" }.to_string(),
+            DecodedVal::EventTsStr(ts_ns, mode) => {
+                let mut buf = [0u8; 32];
+                format_event_ts_utc(ts_ns, mode, &mut buf).to_string()
+            }
         }
     }
 
@@ -1151,7 +1168,8 @@ impl LogIndex {
             .saturating_add(block.entries.ts_delta_ns(slot).unwrap_or(0));
         block.facets.visit_slot(slot, ts, |kid, decoded| {
             let kname = self.key_name(kid).unwrap_or("");
-            f(kname, self.resolve_decoded_ref(block, decoded));
+            let mut ts_buf = [0u8; 32];
+            f(kname, self.resolve_decoded_ref(block, decoded, &mut ts_buf));
         });
         let flags = block.entries.flags_at(slot).unwrap_or(0);
         if flags & (FLAG_ELIDED_SOURCE | FLAG_ELIDED_HOST | FLAG_ELIDED_SERVICE) != 0 {
@@ -1208,8 +1226,11 @@ impl LogIndex {
             .saturating_add(block.entries.ts_delta_ns(slot).unwrap_or(0));
         let mut matched = false;
         block.facets.visit_slot(slot, ts, |pair_kid, decoded| {
-            if !matched && pair_kid == kid && test(self.resolve_decoded_ref(block, decoded)) {
-                matched = true;
+            if !matched && pair_kid == kid {
+                let mut ts_buf = [0u8; 32];
+                if test(self.resolve_decoded_ref(block, decoded, &mut ts_buf)) {
+                    matched = true;
+                }
             }
         });
         matched
@@ -1228,11 +1249,14 @@ impl LogIndex {
             .saturating_add(block.entries.ts_delta_ns(slot).unwrap_or(0));
         let mut matched = false;
         block.facets.visit_slot(slot, ts, |kid, decoded| {
-            if !matched
-                && self.key_name(kid).is_some_and(is_correlation_key)
-                && self.resolve_decoded_ref(block, decoded).eq_token(expected)
-            {
-                matched = true;
+            if !matched && self.key_name(kid).is_some_and(is_correlation_key) {
+                let mut ts_buf = [0u8; 32];
+                if self
+                    .resolve_decoded_ref(block, decoded, &mut ts_buf)
+                    .eq_token(expected)
+                {
+                    matched = true;
+                }
             }
         });
         matched
@@ -1588,8 +1612,11 @@ impl LogIndex {
             .saturating_add(block.entries.ts_delta_ns(slot).unwrap_or(0));
         let mut matched = false;
         block.facets.visit_slot(slot, ts, |pair_kid, decoded| {
-            if !matched && pair_kid == kid && test(self.resolve_decoded_ref(block, decoded)) {
-                matched = true;
+            if !matched && pair_kid == kid {
+                let mut ts_buf = [0u8; 32];
+                if test(self.resolve_decoded_ref(block, decoded, &mut ts_buf)) {
+                    matched = true;
+                }
             }
         });
         matched
