@@ -83,6 +83,18 @@ pub struct ContractOutput<T> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct FacetValueCount {
+    pub value: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct SummaryFacet {
+    pub key: String,
+    pub values: Vec<FacetValueCount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct SummaryResponse {
     pub schema_version: u32,
     pub total: usize,
@@ -97,6 +109,8 @@ pub struct SummaryResponse {
     pub top_error_templates: Vec<TemplateBrief>,
     pub anomalies: Vec<String>,
     pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_facets: Option<Vec<SummaryFacet>>,
     pub truncated: bool,
     pub remaining: usize,
     pub estimated_tokens: usize,
@@ -308,6 +322,7 @@ fn cap_text_hard(text: &str, max_tokens: usize) -> String {
 pub struct SummaryOpts<'a> {
     pub query: &'a str,
     pub after: Option<u64>,
+    pub include_facets: bool,
     pub budget: Option<usize>,
     pub mode: BudgetMode,
     pub redact: bool,
@@ -318,9 +333,28 @@ pub fn build_summary(
     opts: SummaryOpts<'_>,
 ) -> Result<ContractOutput<SummaryResponse>> {
     let (mut summary, cursor) = engine.summary_since(opts.query, opts.after)?;
+    let mut top_facets: Option<Vec<SummaryFacet>> = if opts.include_facets {
+        let raw = engine.facets_since(opts.query, opts.after, 8)?;
+        let mut list: Vec<SummaryFacet> = raw
+            .into_iter()
+            .map(|fc| SummaryFacet {
+                key: fc.key,
+                values: fc
+                    .values
+                    .into_iter()
+                    .map(|(value, count)| FacetValueCount { value, count })
+                    .collect(),
+            })
+            .collect();
+        list.truncate(12);
+        Some(list)
+    } else {
+        None
+    };
     let mut tpl_red: Vec<RedactionSummary> = Vec::with_capacity(summary.top_error_templates.len());
     let mut anom_red: Vec<RedactionSummary> = Vec::with_capacity(summary.anomalies.len());
     let mut src_red: Vec<RedactionSummary> = Vec::with_capacity(summary.sources.len());
+    let mut facet_red: Vec<RedactionSummary> = Vec::new();
 
     if opts.redact {
         for brief in &mut summary.top_error_templates {
@@ -336,16 +370,28 @@ pub fn build_summary(
             redact::redact_string_in_place(src, &mut s);
             src_red.push(s);
         }
+        if let Some(facets) = top_facets.as_mut() {
+            for facet in facets.iter_mut() {
+                facet_red.push(redact::redact_summary_facet(facet));
+            }
+        }
     }
 
-    let recompute_red =
-        |tpls: &[RedactionSummary], anoms: &[RedactionSummary], srcs: &[RedactionSummary]| {
-            let mut out = RedactionSummary::default();
-            for r in tpls.iter().chain(anoms.iter()).chain(srcs.iter()) {
-                out.merge(r);
-            }
-            out
-        };
+    let recompute_red = |tpls: &[RedactionSummary],
+                         anoms: &[RedactionSummary],
+                         srcs: &[RedactionSummary],
+                         facets: &[RedactionSummary]| {
+        let mut out = RedactionSummary::default();
+        for r in tpls
+            .iter()
+            .chain(anoms.iter())
+            .chain(srcs.iter())
+            .chain(facets.iter())
+        {
+            out.merge(r);
+        }
+        out
+    };
 
     let mut resp = SummaryResponse {
         schema_version: SCHEMA_VERSION,
@@ -360,12 +406,13 @@ pub fn build_summary(
         top_error_templates: summary.top_error_templates,
         anomalies: summary.anomalies,
         sources: summary.sources,
+        top_facets,
         truncated: false,
         remaining: 0,
         estimated_tokens: 0,
         next_cursor: cursor.next_cursor,
         cursor_reset: cursor.cursor_reset,
-        redactions: recompute_red(&tpl_red, &anom_red, &src_red),
+        redactions: recompute_red(&tpl_red, &anom_red, &src_red, &facet_red),
     };
 
     if let Some(budget) = opts.budget {
@@ -380,7 +427,10 @@ pub fn build_summary(
             if cur <= budget {
                 break;
             }
-            let dropped = if resp.anomalies.pop().is_some() {
+            let dropped = if resp.top_facets.as_mut().and_then(Vec::pop).is_some() {
+                facet_red.pop();
+                true
+            } else if resp.anomalies.pop().is_some() {
                 anom_red.pop();
                 true
             } else if resp.top_error_templates.pop().is_some() {
@@ -398,7 +448,7 @@ pub fn build_summary(
             if dropped {
                 resp.truncated = true;
                 resp.remaining += 1;
-                resp.redactions = recompute_red(&tpl_red, &anom_red, &src_red);
+                resp.redactions = recompute_red(&tpl_red, &anom_red, &src_red, &facet_red);
             } else {
                 break;
             }
@@ -480,6 +530,23 @@ pub fn render_summary_text(summary: &SummaryResponse) -> String {
     } else {
         for a in &summary.anomalies {
             lines.push(format!("  - {a}"));
+        }
+    }
+    if let Some(facets) = &summary.top_facets {
+        lines.push("top_facets:".into());
+        if facets.is_empty() {
+            lines.push("  (none)".into());
+        } else {
+            for f in facets {
+                let vals = f
+                    .values
+                    .iter()
+                    .take(5)
+                    .map(|v| format!("{}={}", v.value, v.count))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!("  {}: {vals}", f.key));
+            }
         }
     }
     if summary.truncated {

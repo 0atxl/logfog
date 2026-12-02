@@ -186,6 +186,10 @@ pub fn call_tool_structured_with_redact(
 fn summary_call(engine: &Engine, args: &Value, redact: bool) -> Result<McpToolOutcome> {
     let q = args.get("q").and_then(|v| v.as_str()).unwrap_or("");
     let after = args.get("after").and_then(|v| v.as_u64());
+    let include_facets = args
+        .get("include_facets")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let budget = args
         .get("token_budget")
         .and_then(|v| v.as_u64())
@@ -196,6 +200,7 @@ fn summary_call(engine: &Engine, args: &Value, redact: bool) -> Result<McpToolOu
         SummaryOpts {
             query: q,
             after,
+            include_facets,
             budget: Some(budget),
             mode: BudgetMode::Mcp,
             redact,
@@ -390,6 +395,7 @@ pub fn summary_token_guard(engine: &Engine) -> Result<(SummaryResponse, String)>
         SummaryOpts {
             query: "",
             after: None,
+            include_facets: false,
             budget: Some(DEFAULT_SUMMARY_BUDGET),
             mode: BudgetMode::Mcp,
             redact: true,
@@ -420,6 +426,7 @@ pub fn tool_defs() -> Vec<Tool> {
                 "properties": {
                     "q": { "type": "string", "description": "Optional filter using LogFog query syntax" },
                     "after": { "type": "integer", "minimum": 0, "description": "Only summarize events with monotonic seq > after" },
+                    "include_facets": { "type": "boolean", "description": "Include Space-Saving heavy-hitter top facets (default false)" },
                     "token_budget": { "type": "integer", "minimum": 1, "description": "Maximum response token budget (default 500)" }
                 },
                 "additionalProperties": false

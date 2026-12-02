@@ -8,11 +8,13 @@
 //! `service`) using per-event flag bits. Raw payloads are never copied.
 
 mod compact;
+pub mod sketch;
 
 use crate::index::compact::{
     hash_str64, BlockEntries, CorrelationMap, DecodedVal, FacetStorage, Packed, PackedVal,
     FLAG_ELIDED_HOST, FLAG_ELIDED_SERVICE, FLAG_ELIDED_SOURCE, FLAG_TIME_PARSED,
 };
+use crate::index::sketch::SpaceSaving;
 use crate::parser::{ParsedEvent, RawGroup};
 use crate::spool::{RollingSpoolReader, RollingSpoolWriter};
 use crate::types::{is_correlation_key, FacetValue, Level};
@@ -336,8 +338,8 @@ pub struct LogIndex {
     intern: Interner,
     key_ids: HashMap<String, u16>,
     key_names: Vec<String>,
-    /// key id -> display value -> count. Capped per key (replaced by Space-Saving in R9).
-    facet_counts: HashMap<u16, HashMap<String, u64>>,
+    /// key id -> Space-Saving heavy-hitter sketch (`k = 256`).
+    facet_counts: HashMap<u16, SpaceSaving>,
     correlation: CorrelationMap,
     pub level_counts: [u64; 7],
     pub min_ts: i64,
@@ -644,6 +646,11 @@ impl LogIndex {
             self.evicted_max_seq = self.evicted_max_seq.max(u64::from(last_id));
         }
         let mut corr_hashes: Vec<u64> = Vec::new();
+        let mut dec_facets: Vec<(u16, String)> = Vec::new();
+        let mut elided_source_count = 0u64;
+        let mut elided_host_count = 0u64;
+        let mut elided_service_count = 0u64;
+        let block_file_id = self.blocks[bi].file_id;
         {
             let block = &self.blocks[bi];
             for slot in 0..count {
@@ -653,19 +660,63 @@ impl LogIndex {
                         self.level_counts[lv] = self.level_counts[lv].saturating_sub(1);
                     }
                 }
+                let flags = block.entries.flags_at(slot).unwrap_or(0);
+                if flags & FLAG_ELIDED_SOURCE != 0 {
+                    elided_source_count += 1;
+                }
+                if flags & FLAG_ELIDED_HOST != 0 {
+                    elided_host_count += 1;
+                }
+                if flags & FLAG_ELIDED_SERVICE != 0 {
+                    elided_service_count += 1;
+                }
             }
             block
                 .facets
                 .visit_all_pairs(block.base_ts_ns, &block.entries, |kid, decoded| {
+                    let s = self.resolve_decoded_display(block, decoded);
                     if let Some(kname) = self.key_name(kid) {
-                        if is_correlation_key(kname) {
-                            let s = self.resolve_decoded_display(block, decoded);
-                            if !s.is_empty() && s != "null" {
-                                corr_hashes.push(hash_str64(&s));
-                            }
+                        if is_correlation_key(kname) && !s.is_empty() && s != "null" {
+                            corr_hashes.push(hash_str64(&s));
                         }
                     }
+                    dec_facets.push((kid, s));
                 });
+        }
+        for (kid, s) in dec_facets {
+            if let Some(sketch) = self.facet_counts.get_mut(&kid) {
+                sketch.decrement_str(&s);
+            }
+        }
+        if elided_source_count > 0 {
+            if let Some(&kid) = self.key_ids.get("source") {
+                let name = self.files[block_file_id as usize].origin.name.clone();
+                if let Some(sketch) = self.facet_counts.get_mut(&kid) {
+                    for _ in 0..elided_source_count {
+                        sketch.decrement_str(&name);
+                    }
+                }
+            }
+        }
+        if elided_host_count > 0 {
+            if let Some(&kid) = self.key_ids.get("host") {
+                let host = self.files[block_file_id as usize].origin.host.clone();
+                if let Some(sketch) = self.facet_counts.get_mut(&kid) {
+                    for _ in 0..elided_host_count {
+                        sketch.decrement_str(&host);
+                    }
+                }
+            }
+        }
+        if elided_service_count > 0 {
+            if let Some(&kid) = self.key_ids.get("service") {
+                let svc = self.files[block_file_id as usize].origin.service.clone();
+                if let Some(sketch) = self.facet_counts.get_mut(&kid) {
+                    for _ in 0..elided_service_count {
+                        sketch.decrement_str(&svc);
+                    }
+                }
+            }
         }
         for h in corr_hashes {
             self.correlation.prune_hash_range(h, first_id, last_id);
@@ -868,13 +919,10 @@ impl LogIndex {
             let Some(kid) = self.key_id(k) else {
                 continue;
             };
-            let display = v.display();
-            let bucket = self.facet_counts.entry(kid).or_default();
-            if let Some(n) = bucket.get_mut(&display) {
-                *n += 1;
-            } else if bucket.len() < 200 {
-                bucket.insert(display, 1);
-            }
+            self.facet_counts
+                .entry(kid)
+                .or_default()
+                .observe_facet_value(v);
         }
     }
 
@@ -1171,12 +1219,10 @@ impl LogIndex {
             if name == "format_detail" || name == "stack" {
                 continue;
             }
-            let Some(map) = self.facet_counts.get(&id) else {
+            let Some(sketch) = self.facet_counts.get(&id) else {
                 continue;
             };
-            let mut vals: Vec<(String, u64)> = map.iter().map(|(k, v)| (k.clone(), *v)).collect();
-            vals.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-            vals.truncate(limit);
+            let vals = sketch.top(limit);
             if !vals.is_empty() {
                 out.push((name, vals));
             }

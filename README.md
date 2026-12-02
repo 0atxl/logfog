@@ -105,7 +105,7 @@ level:error service:api status:>=500 -service:healthcheck "timeout" /disk full/ 
 `http://127.0.0.1:7474`
 
 - Stacked INFO / WARN / ERROR histogram. Drag across it to brush a time window. The chart itself stays on the text query so the brush does not collapse the range.
-- Facet sidebar with discovered fields and top counts. `+` includes a value, `–` excludes it.
+- Facet sidebar with discovered fields and top counts (backed by Space-Saving heavy-hitter sketches, `k = 256`, exact up to 256 distinct values per key). `+` includes a value, `–` excludes it.
 - Virtualized table. The server pages with `offset` and `limit`.
 - Row drawer: facets, folded stack, **Show context (±20 lines)**, **Copy Markdown** (secret-redacted by default via `GET /api/markdown`), and **Correlate** on `trace_id` / `request_id` / `correlation_id`.
 - Patterns tab: Drain templates, severity mix, sparkline, spike note. Click a row to filter `template:<id>`.
@@ -124,7 +124,7 @@ Context accepts `id`, or `file_id` plus `offset` or `line`, and `n` (default 20)
 
 | Command | What it prints |
 | --- | --- |
-| `summary` | Totals, span, severity, top error templates, anomaly lines, `next_cursor`. Supports `-q`, `--after`, `--budget`. |
+| `summary` | Totals, span, severity, top error templates, anomaly lines, `next_cursor`. Supports `-q`, `--after`, `--facets`, `--budget`. |
 | `patterns` | Templates. `--sort count\|spike\|rare`, `--level`, `--service`, `--after`, `--budget`. |
 | `query <EXPR>` | Matching lines. Supports `--after`, `--budget`, `--oldest`. `--json` defaults to newest-first. |
 | `trace <ID>` | Chronological events for that trace, request, span, or correlation id. Supports `--budget`. |
@@ -173,7 +173,7 @@ Tools, all read-only (`readOnlyHint: true`, `openWorldHint: false`), each advert
 
 | Tool | Budget & Parameters |
 | --- | --- |
-| `logfog_summary` | Default 500 tokens (`q`, `after`, `token_budget`): totals, span, severity, top 10 error templates, anomaly windows, `next_cursor`. |
+| `logfog_summary` | Default 500 tokens (`q`, `after`, `include_facets`, `token_budget`): totals, span, severity, top 10 error templates, anomaly windows, `next_cursor`. |
 | `logfog_patterns` | Default 2000 tokens (`level`, `service`, `q`, `sort`: `count`\|`spike`\|`rare`, `limit`, `after`, `token_budget`). |
 | `logfog_query` | Default 2000 tokens (`q`, `limit`, `after`, `token_budget`, `newest_first`). Deduped; each row includes `id`, `seq`, `file_id`, `line`, `offset`. |
 | `logfog_trace` | Default 2000 tokens (`id`, `token_budget`): chronological cross-service lifecycle. |

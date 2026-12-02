@@ -1163,7 +1163,17 @@ impl Engine {
     }
 
     pub fn facets_for(&self, q: &str, limit: usize) -> Result<Vec<FacetCount>> {
-        if q.trim().is_empty() {
+        self.facets_since(q, None, limit)
+    }
+
+    pub fn facets_since(
+        &self,
+        q: &str,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<FacetCount>> {
+        let cursor = self.resolve_cursor(after);
+        if q.trim().is_empty() && cursor.min_seq_exclusive == 0 {
             return Ok(self
                 .index
                 .global_facets(limit)
@@ -1171,36 +1181,43 @@ impl Engine {
                 .map(|(key, values)| FacetCount { key, values })
                 .collect());
         }
-        let ids = self.query(q)?;
-        let mut counts: HashMap<String, HashMap<String, u64>> = HashMap::new();
-        for id in ids {
-            for (k, v) in self.index.facets_of(id) {
+        let ids = if q.trim().is_empty() {
+            self.index.live_ids_after(cursor.min_seq_exclusive)
+        } else {
+            let parsed = query::parse(q, self.index.max_ts)?;
+            self.search_since(&parsed, None, None, cursor.min_seq_exclusive)
+        };
+        Ok(self.facets_for_ids(&ids, limit))
+    }
+
+    pub fn facets_for_ids(&self, ids: &[u32], limit: usize) -> Vec<FacetCount> {
+        let mut sketches: HashMap<String, crate::index::sketch::SpaceSaving> = HashMap::new();
+        for &id in ids {
+            self.index.visit_facets_ref(id, |k, v| {
                 if k == "stack" || k == "format_detail" {
-                    continue;
+                    return;
                 }
-                let display = v.display();
-                let bucket = counts.entry(k).or_default();
-                if let Some(n) = bucket.get_mut(&display) {
-                    *n += 1;
-                } else if bucket.len() < 200 {
-                    bucket.insert(display, 1);
+                if let Some(sketch) = sketches.get_mut(k) {
+                    sketch.observe_facet_ref(v);
+                } else {
+                    let mut sketch = crate::index::sketch::SpaceSaving::new();
+                    sketch.observe_facet_ref(v);
+                    sketches.insert(k.to_string(), sketch);
                 }
-            }
+            });
         }
-        let mut keys: Vec<String> = counts.keys().cloned().collect();
+        let mut keys: Vec<String> = sketches.keys().cloned().collect();
         keys.sort_by(|a, b| facet_rank(a).cmp(&facet_rank(b)).then(a.cmp(b)));
         let mut out = Vec::new();
         for key in keys {
-            let mut values: Vec<(String, u64)> = counts
-                .remove(&key)
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            values.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-            values.truncate(limit);
-            out.push(FacetCount { key, values });
+            if let Some(sketch) = sketches.remove(&key) {
+                let values = sketch.top(limit);
+                if !values.is_empty() {
+                    out.push(FacetCount { key, values });
+                }
+            }
         }
-        Ok(out)
+        out
     }
 }
 
@@ -1211,6 +1228,7 @@ fn facet_rank(name: &str) -> u8 {
         "source" => 2,
         "status" => 3,
         "host" => 4,
+        "method" => 5,
         _ => 9,
     }
 }

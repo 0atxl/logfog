@@ -7,7 +7,7 @@
 //! Raw log bytes in the index, browser interactive views, TUI, and query
 //! matching remain untouched. Opt out with `--no-redact` or `LOGFOG_REDACT=0`.
 
-use crate::contract::RedactionSummary;
+use crate::contract::{FacetValueCount, RedactionSummary, SummaryFacet};
 use crate::engine::{ContextView, EventPreview, PatternRow, TemplateBrief, TemplateDelta};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::{Captures, Regex};
@@ -409,6 +409,29 @@ pub fn redact_event_preview(ev: &mut EventPreview) -> RedactionSummary {
 pub fn redact_template_brief(brief: &mut TemplateBrief) -> RedactionSummary {
     let mut summary = RedactionSummary::default();
     redact_string_in_place(&mut brief.template, &mut summary);
+    summary
+}
+
+pub fn redact_summary_facet(facet: &mut SummaryFacet) -> RedactionSummary {
+    let mut summary = RedactionSummary::default();
+    let sensitive = is_sensitive_key(&facet.key);
+    let mut merged: BTreeMap<String, u64> = BTreeMap::new();
+    for entry in &mut facet.values {
+        let before = summary.total;
+        redact_string_in_place(&mut entry.value, &mut summary);
+        if summary.total == before && sensitive && !is_placeholder_or_benign(&entry.value) {
+            let kind = kv_kind_for_key(&facet.key);
+            entry.value = format!("<redacted:{kind}>");
+            summary.record(kind, 1);
+        }
+        *merged.entry(entry.value.clone()).or_insert(0) += entry.count;
+    }
+    let mut out: Vec<FacetValueCount> = merged
+        .into_iter()
+        .map(|(value, count)| FacetValueCount { value, count })
+        .collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count).then(a.value.cmp(&b.value)));
+    facet.values = out;
     summary
 }
 

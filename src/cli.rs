@@ -28,7 +28,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Severity totals, time span, top error templates, anomaly windows.
-    Summary(Common),
+    Summary(SummaryArgs),
     /// Drain templates sorted by count or spike.
     Patterns(PatternArgs),
     /// Run a facet / regex / time query.
@@ -95,6 +95,15 @@ struct Common {
     remote_lines: usize,
     /// Files, directories, or globs. `-` reads stdin.
     paths: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct SummaryArgs {
+    #[command(flatten)]
+    common: Common,
+    /// Include Space-Saving heavy-hitter top facets (`top_facets` in `--json`).
+    #[arg(long)]
+    facets: bool,
 }
 
 #[derive(Args, Debug)]
@@ -224,7 +233,7 @@ struct TraceArgs {
 pub fn run() -> Result<()> {
     let cli = Cli::parse_from(normalize_args(std::env::args()));
     match cli.command {
-        Command::Summary(common) => cmd_summary(common),
+        Command::Summary(args) => cmd_summary(args),
         Command::Patterns(args) => cmd_patterns(args),
         Command::Query(args) => cmd_query(args),
         Command::Trace(args) => cmd_trace(args),
@@ -390,8 +399,9 @@ fn load_named(name: &str) -> Result<Engine> {
     Ok(engine)
 }
 
-fn cmd_summary(common: Common) -> Result<()> {
-    let engine = load_common(&common, true)?;
+fn cmd_summary(args: SummaryArgs) -> Result<()> {
+    let common = &args.common;
+    let engine = load_common(common, true)?;
     let redact = crate::redact::redaction_enabled(common.no_redact);
     let mode = if common.json {
         BudgetMode::Json
@@ -408,6 +418,7 @@ fn cmd_summary(common: Common) -> Result<()> {
         SummaryOpts {
             query: &common.query,
             after: common.after,
+            include_facets: args.facets,
             budget,
             mode,
             redact,
