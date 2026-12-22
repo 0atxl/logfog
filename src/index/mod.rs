@@ -1634,6 +1634,11 @@ impl LogIndex {
     }
 
     #[inline]
+    pub(crate) fn level_at(&self, bi: usize, slot: usize) -> Level {
+        level_from_u8(self.blocks[bi].entries.level_at(slot).unwrap_or(0))
+    }
+
+    #[inline]
     pub(crate) fn template_at(&self, bi: usize, slot: usize) -> u32 {
         self.blocks[bi]
             .entries

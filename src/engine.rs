@@ -1075,10 +1075,19 @@ impl Engine {
         let before = read_lines_before(&file.bytes, rec.offset, n as usize);
         let after = read_lines_after(&file.bytes, ev_end, n as usize);
         let stack = if event_lines.contains('\n') {
-            event_lines
-                .split_once('\n')
-                .map(|(_, r)| r.to_string())
-                .unwrap_or_default()
+            if parser::is_multiline_json_text(&event_lines) {
+                self.index
+                    .facets_of(id)
+                    .into_iter()
+                    .find(|(k, _)| k == "stack")
+                    .map(|(_, v)| v.display())
+                    .unwrap_or_default()
+            } else {
+                event_lines
+                    .split_once('\n')
+                    .map(|(_, r)| r.to_string())
+                    .unwrap_or_default()
+            }
         } else {
             String::new()
         };
@@ -1105,13 +1114,11 @@ impl Engine {
                 "requestId",
                 "traceId",
             ] {
-                let q = Query {
-                    preds: vec![Pred::Field {
-                        key: key.into(),
-                        op: FieldOp::Eq(id.to_string()),
-                        neg: false,
-                    }],
-                };
+                let q = Query::from_pred(Pred::Field {
+                    key: key.into(),
+                    op: FieldOp::Eq(id.to_string()),
+                    neg: false,
+                });
                 ids.extend(self.search(&q, None, None));
             }
             ids.sort_unstable();
@@ -1228,7 +1235,7 @@ impl Engine {
     pub fn query_page(&self, req: PageQuery<'_>) -> Result<QueryPage> {
         let cursor = self.resolve_cursor(req.after);
         let parsed = if req.query.trim().is_empty() {
-            Query { preds: Vec::new() }
+            Query { expr: None }
         } else {
             self.parse_query(req.query)?
         };

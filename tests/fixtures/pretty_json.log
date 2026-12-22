@@ -1,0 +1,39 @@
+{
+  "level": "info",
+  "time": "2026-12-01T10:00:00Z",
+  "msg": "request started",
+  "service": "gateway",
+  "trace_id": "pj-1",
+  "meta": {
+    "note": "braces { } and \"quoted\" value",
+    "tags": ["edge", "v2"]
+  }
+}
+{
+  "level": 50,
+  "time": "2026-12-01T10:00:01Z",
+  "msg": "upstream failed",
+  "service": "gateway",
+  "status": 503,
+  "trace_id": "pj-1",
+  "err": {
+    "message": "bad gateway",
+    "stack": "Error: bad gateway\n    at proxy (gateway.js:12:5)"
+  }
+}
+
+2026-12-01T10:00:02Z WARN interleaved plain line service=worker
+
+{
+  "time": "2026-12-01T10:00:03Z",
+  "event": "heartbeat",
+  "note": "at idle loop File \"x.py\""
+}
+api_1 | {
+api_1 |   "level": "info",
+api_1 |   "time": "2026-12-01T10:00:04Z",
+api_1 |   "msg": "compose pretty ok",
+api_1 |   "detail": {
+api_1 |     "ok": true
+api_1 |   }
+api_1 | }

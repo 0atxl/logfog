@@ -388,3 +388,205 @@ async fn live_ingest_throughput_stays_within_10pct_under_10_concurrent_queries()
         );
     }
 }
+
+#[test]
+fn boolean_planner_matches_bruteforce_ast_evaluator() {
+    use logfog::query::{Cmp, Expr, FieldOp, Pred};
+    use logfog::types::Level;
+
+    let mut data = Vec::new();
+    let base_ms = 1_794_743_100_000i64;
+    for i in 0..400u32 {
+        let lvl = match i % 10 {
+            0 => 50,
+            2 => 60,
+            3 => 40,
+            5 => 20,
+            _ => 30,
+        };
+        let svc = ["api", "worker", "billing", "auth"][(i as usize) % 4];
+        let status = match lvl {
+            60 => 500,
+            50 => 503,
+            40 => 429,
+            _ => 200,
+        };
+        let ts_ms = if i % 7 == 0 {
+            base_ms + i64::from(i.saturating_sub(5)) * 1_000
+        } else {
+            base_ms + i64::from(i) * 1_000
+        };
+        let host_override = if i == 200 || i == 201 {
+            r#","host":"special-box""#
+        } else {
+            ""
+        };
+        let svc_override = if i == 100 {
+            r#","service":"canary""#
+        } else {
+            ""
+        };
+        let _ = svc_override;
+        let line = format!(
+            r#"{{"level":{lvl},"time":{ts_ms},"msg":"handled op {i}","service":"{svc}","status":{status},"req_num":{i},"trace_id":"tr-{}"{host_override}}}"#,
+            i / 5
+        );
+        data.extend_from_slice(line.as_bytes());
+        data.push(b'\n');
+    }
+
+    let mut engine = Engine::new();
+    engine.ingest_bytes(Origin::file("bool.log"), data).unwrap();
+
+    fn level_match(actual: Level, cmp: Cmp, expected: Level) -> bool {
+        match cmp {
+            Cmp::Eq => actual == expected,
+            Cmp::Gt => actual != Level::Unknown && actual.rank() > expected.rank(),
+            Cmp::Gte => actual != Level::Unknown && actual.rank() >= expected.rank(),
+            Cmp::Lt => actual != Level::Unknown && actual.rank() < expected.rank(),
+            Cmp::Lte => actual != Level::Unknown && actual.rank() <= expected.rank(),
+        }
+    }
+
+    fn eval_brute(engine: &Engine, id: u32, expr: &Expr) -> bool {
+        let p = engine.preview(id).unwrap();
+        let rec = engine.record(id).unwrap();
+        match expr {
+            Expr::And(v) => v.iter().all(|c| eval_brute(engine, id, c)),
+            Expr::Or(v) => v.iter().any(|c| eval_brute(engine, id, c)),
+            Expr::Not(inner) => !eval_brute(engine, id, inner),
+            Expr::Pred(pred) => match pred {
+                Pred::Level { cmp, level, neg } => {
+                    let m = level_match(rec.level, *cmp, *level);
+                    if *neg {
+                        !m
+                    } else {
+                        m
+                    }
+                }
+                Pred::Template { id: tid, neg } => {
+                    let m = rec.template_id == *tid;
+                    if *neg {
+                        !m
+                    } else {
+                        m
+                    }
+                }
+                Pred::Field { key, op, neg } => {
+                    let m = p.facets.get(key).is_some_and(|val| match op {
+                        FieldOp::Eq(exp) => val.eq_ignore_ascii_case(exp),
+                        FieldOp::Num(nop, rhs) => {
+                            val.parse::<f64>().is_ok_and(|n| nop.test(n, *rhs))
+                        }
+                        FieldOp::Range(lo, hi) => {
+                            val.parse::<f64>().is_ok_and(|n| n >= *lo && n <= *hi)
+                        }
+                    });
+                    if *neg {
+                        !m
+                    } else {
+                        m
+                    }
+                }
+                Pred::Text { needle, neg } => {
+                    let bytes = engine.index.raw_bytes(id).unwrap();
+                    let raw = String::from_utf8_lossy(&bytes);
+                    let m = raw
+                        .to_ascii_lowercase()
+                        .contains(&needle.to_ascii_lowercase());
+                    if *neg {
+                        !m
+                    } else {
+                        m
+                    }
+                }
+                Pred::Regex { re, neg } => {
+                    let bytes = engine.index.raw_bytes(id).unwrap();
+                    let raw = String::from_utf8_lossy(&bytes);
+                    let m = re.is_match(&raw);
+                    if *neg {
+                        !m
+                    } else {
+                        m
+                    }
+                }
+                Pred::TimeGte(ns) => rec.ts_ns > 0 && rec.ts_ns >= *ns,
+                Pred::TimeLte(ns) => rec.ts_ns > 0 && rec.ts_ns <= *ns,
+            },
+        }
+    }
+
+    let anchor = engine.query_anchor_ns();
+    let from_ns = Some((base_ms + 50_000) * 1_000_000);
+    let to_ns = Some((base_ms + 320_000) * 1_000_000);
+
+    let cases = [
+        "level:error OR level:fatal",
+        "(level:error OR level:warn) service:api",
+        "level:error OR status:>=500",
+        "level:fatal || (level:warn && service:worker)",
+        "-(level:info OR level:debug)",
+        "NOT (level:info OR level:debug) service:billing",
+        "(level:error OR req_num:350) -host:special-box",
+        "host:special-box OR trace_id:tr-10",
+        "service:api (host:special-box OR level:error)",
+        "((level:error OR req_num:42) AND (service:api OR service:worker))",
+        "(level:error since:120s) OR (req_num:10 until:380s)",
+        "NOT level:info -service:worker",
+        "service:api NOT (level:info OR level:debug OR status:429)",
+        "level:missing_key:foo OR level:error",
+        "(trace_id:tr-40 OR status:500..503) -req_num:200",
+        "-(req_num:200 OR level:info) since:300s",
+    ];
+
+    for (idx, expr_str) in cases.iter().enumerate() {
+        // Skip intentionally invalid syntax case #13 (`level:missing_key:foo`).
+        if idx == 13 {
+            assert!(query::parse(expr_str, anchor).is_err());
+            continue;
+        }
+        let parsed = query::parse(expr_str, anchor)
+            .unwrap_or_else(|e| panic!("failed to parse `{expr_str}`: {e}"));
+        let root = parsed.expr.as_ref().unwrap();
+        let (f_ns, t_ns, after_seq) = if idx % 2 == 0 {
+            (from_ns, to_ns, 50u64)
+        } else {
+            (None, None, 0u64)
+        };
+        let actual = query::plan::search_since(&engine.index, &parsed, f_ns, t_ns, after_seq);
+        let mut expected: Vec<u32> = (0..engine.len())
+            .filter(|&id| u64::from(id) + 1 > after_seq)
+            .filter(|&id| {
+                let rec = engine.record(id).unwrap();
+                if let Some(lo) = f_ns {
+                    if rec.ts_ns <= 0 || rec.ts_ns < lo {
+                        return false;
+                    }
+                }
+                if let Some(hi) = t_ns {
+                    if rec.ts_ns <= 0 || rec.ts_ns > hi {
+                        return false;
+                    }
+                }
+                eval_brute(&engine, id, root)
+            })
+            .collect();
+        expected.sort_by_key(|&id| {
+            let rec = engine.record(id).unwrap();
+            (rec.ts_ns <= 0, rec.ts_ns, rec.file_id, rec.offset)
+        });
+        assert_eq!(actual, expected, "mismatch for query `{expr_str}`");
+    }
+
+    // Extra case: missing field key OR indexed level.
+    let parsed = query::parse("nonexistent:foo OR level:fatal", anchor).unwrap();
+    let actual = query::plan::search_since(&engine.index, &parsed, None, None, 0);
+    let mut expected: Vec<u32> = (0..engine.len())
+        .filter(|&id| eval_brute(&engine, id, parsed.expr.as_ref().unwrap()))
+        .collect();
+    expected.sort_by_key(|&id| {
+        let rec = engine.record(id).unwrap();
+        (rec.ts_ns <= 0, rec.ts_ns, rec.file_id, rec.offset)
+    });
+    assert_eq!(actual, expected);
+}

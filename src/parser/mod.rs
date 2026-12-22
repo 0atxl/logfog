@@ -19,6 +19,12 @@ use std::sync::OnceLock;
 
 pub use ansi::strip_ansi;
 
+/// Maximum number of lines reassembled into one pretty-printed JSON object.
+pub const MAX_MULTILINE_JSON_LINES: usize = 256;
+/// Strictly below `Engine::chunk_end`'s 256 KiB chunk window so an incomplete
+/// JSON object cannot stall chunked ingest.
+const MAX_MULTILINE_JSON_BYTES: usize = 128 * 1024;
+
 /// One folded event, described by a byte range in the source buffer.
 #[derive(Debug, Clone)]
 pub struct RawGroup {
@@ -68,10 +74,10 @@ pub fn extract_groups(data: &[u8], base_offset: u64, streaming: bool) -> (Vec<Ra
     if usable == 0 {
         return (Vec::new(), base_offset);
     }
-    let mut ranges = fold_ranges(&lines[..usable]);
+    let mut ranges = fold_ranges(&lines[..usable], streaming);
     if streaming {
         if let Some(last) = ranges.last().copied() {
-            if group_is_open(&lines[last.0..last.1]) {
+            if !last.2 && group_is_open(&lines[last.0..last.1]) {
                 ranges.pop();
             }
         }
@@ -81,7 +87,7 @@ pub fn extract_groups(data: &[u8], base_offset: u64, streaming: bool) -> (Vec<Ra
     }
     let groups = ranges
         .into_iter()
-        .map(|(start, end)| make_group(&lines[start..end]))
+        .map(|(start, end, _)| make_group(&lines[start..end]))
         .collect::<Vec<_>>();
     let last = groups.last().expect("ranges non-empty");
     let new_off = last.offset + u64::from(last.len);
@@ -158,8 +164,9 @@ fn split_lines(data: &[u8], base_offset: u64) -> Vec<LineRef> {
     out
 }
 
-/// Fold stack continuations. Returns half-open ranges into `lines`.
-fn fold_ranges(lines: &[LineRef]) -> Vec<(usize, usize)> {
+/// Fold pretty-printed JSON objects and stack continuations.
+/// Returns `(start, end, is_complete_json)` half-open ranges into `lines`.
+fn fold_ranges(lines: &[LineRef], streaming: bool) -> Vec<(usize, usize, bool)> {
     let mut groups = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -169,6 +176,15 @@ fn fold_ranges(lines: &[LineRef]) -> Vec<(usize, usize)> {
         {
             i += 1;
             continue;
+        }
+        match try_fold_multiline_json(lines, i, streaming) {
+            JsonFoldOutcome::Complete(end) => {
+                groups.push((i, end, true));
+                i = end;
+                continue;
+            }
+            JsonFoldOutcome::HoldOpen => break,
+            JsonFoldOutcome::NotJson => {}
         }
         let start = i;
         let mut stack = StackFold::from_line(&lines[i].stripped);
@@ -182,9 +198,176 @@ fn fold_ranges(lines: &[LineRef]) -> Vec<(usize, usize)> {
                 break;
             }
         }
-        groups.push((start, i));
+        groups.push((start, i, false));
     }
     groups
+}
+
+#[derive(Default)]
+struct JsonBraceScanner {
+    depth: i32,
+    in_string: bool,
+    escape: bool,
+    saw_open: bool,
+    closed: bool,
+    invalid: bool,
+}
+
+impl JsonBraceScanner {
+    fn feed_line(&mut self, line: &str) {
+        if self.invalid {
+            return;
+        }
+        for &b in line.as_bytes() {
+            if self.in_string {
+                if self.escape {
+                    self.escape = false;
+                } else if b == b'\\' {
+                    self.escape = true;
+                } else if b == b'"' {
+                    self.in_string = false;
+                }
+                continue;
+            }
+            if self.closed {
+                if !b.is_ascii_whitespace() {
+                    self.invalid = true;
+                    return;
+                }
+                continue;
+            }
+            match b {
+                b'"' => self.in_string = true,
+                b'{' => {
+                    self.saw_open = true;
+                    self.depth += 1;
+                }
+                b'}' => {
+                    self.depth -= 1;
+                    if self.depth < 0 {
+                        self.invalid = true;
+                        return;
+                    }
+                    if self.depth == 0 {
+                        self.closed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // RFC 8259 forbids raw unescaped newlines inside JSON strings.
+        if self.in_string {
+            self.invalid = true;
+        }
+    }
+}
+
+fn starts_multiline_json_candidate(body: &str) -> Option<JsonBraceScanner> {
+    let trimmed = body.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let after_brace = trimmed[1..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if let Some(&next) = after_brace.as_bytes().first() {
+        if next != b'"' {
+            return None;
+        }
+    }
+    let mut scanner = JsonBraceScanner::default();
+    scanner.feed_line(trimmed);
+    if !scanner.invalid && scanner.saw_open && scanner.depth > 0 {
+        Some(scanner)
+    } else {
+        None
+    }
+}
+
+enum JsonFoldOutcome {
+    Complete(usize),
+    HoldOpen,
+    NotJson,
+}
+
+fn try_fold_multiline_json(lines: &[LineRef], start: usize, streaming: bool) -> JsonFoldOutcome {
+    let (compose_svc, first_body) = match split_compose_preserve_indent(&lines[start].stripped) {
+        Some((svc, body)) => (Some(svc), body),
+        None => (None, lines[start].stripped.as_str()),
+    };
+    let Some(mut scanner) = starts_multiline_json_candidate(first_body) else {
+        return JsonFoldOutcome::NotJson;
+    };
+    let mut buf = String::from(first_body.trim());
+    let mut total_bytes = first_body.len();
+    let mut j = start + 1;
+    while j < lines.len() && j - start < MAX_MULTILINE_JSON_LINES {
+        let raw = &lines[j].stripped;
+        if raw.starts_with("@@@LOGFOG-STREAM ") || raw.starts_with("@@@LOGFOG-FILE ") {
+            return JsonFoldOutcome::NotJson;
+        }
+        let body = match (compose_svc, split_compose_preserve_indent(raw)) {
+            (Some(expected), Some((svc, b))) if svc == expected => b,
+            (Some(_), _) => return JsonFoldOutcome::NotJson,
+            (None, Some(_)) => return JsonFoldOutcome::NotJson,
+            (None, None) => raw.as_str(),
+        };
+        total_bytes = total_bytes.saturating_add(body.len() + 1);
+        if total_bytes > MAX_MULTILINE_JSON_BYTES {
+            return JsonFoldOutcome::NotJson;
+        }
+        scanner.feed_line(body);
+        if scanner.invalid {
+            return JsonFoldOutcome::NotJson;
+        }
+        buf.push('\n');
+        buf.push_str(body);
+        if scanner.closed && scanner.depth == 0 {
+            return if serde_json::from_str::<serde::de::IgnoredAny>(buf.trim()).is_ok() {
+                JsonFoldOutcome::Complete(j + 1)
+            } else {
+                JsonFoldOutcome::NotJson
+            };
+        }
+        j += 1;
+    }
+    if streaming
+        && (lines.len() - start) < MAX_MULTILINE_JSON_LINES
+        && total_bytes <= MAX_MULTILINE_JSON_BYTES
+    {
+        JsonFoldOutcome::HoldOpen
+    } else {
+        JsonFoldOutcome::NotJson
+    }
+}
+
+/// Returns `true` if `text` (after optional ANSI and Docker Compose prefix
+/// stripping) parses as a complete JSON object.
+pub fn is_multiline_json_text(text: &str) -> bool {
+    let stripped = if text.as_bytes().contains(&0x1b) {
+        std::borrow::Cow::Owned(strip_ansi(text))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    let mut lines = stripped.lines();
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let body = if let Some((svc, first_body)) = split_compose_preserve_indent(first) {
+        let mut out = String::from(first_body);
+        for l in lines {
+            out.push('\n');
+            match split_compose_preserve_indent(l) {
+                Some((s, b)) if s == svc => out.push_str(b),
+                _ => out.push_str(l),
+            }
+        }
+        std::borrow::Cow::Owned(out)
+    } else {
+        stripped
+    };
+    let trimmed = body.trim();
+    trimmed.starts_with('{')
+        && trimmed.ends_with('}')
+        && serde_json::from_str::<serde::de::IgnoredAny>(trimmed).is_ok()
 }
 
 struct StackFold {
@@ -344,12 +527,6 @@ pub fn interpret(first: &str, rest: &str, origin: &Origin) -> ParsedEvent {
             line = remainder.to_string();
         }
     }
-    let mut parsed = parse_one(&line);
-    if parsed.ts_ns == 0 {
-        if let Some(ts) = ts_hint {
-            parsed.ts_ns = ts;
-        }
-    }
     let rest_clean = if let Some(ref svc) = compose {
         rest.lines()
             .map(|l| match split_compose_preserve_indent(l) {
@@ -361,6 +538,23 @@ pub fn interpret(first: &str, rest: &str, origin: &Origin) -> ParsedEvent {
     } else {
         rest
     };
+    let mut parsed_multiline_json = false;
+    let mut parsed = if !rest_clean.is_empty() && line.trim_start().starts_with('{') {
+        let combined = format!("{line}\n{rest_clean}");
+        if let Some(ev) = jsonlog::parse_json_line(combined.trim()) {
+            parsed_multiline_json = true;
+            ev
+        } else {
+            parse_one(&line)
+        }
+    } else {
+        parse_one(&line)
+    };
+    if parsed.ts_ns == 0 {
+        if let Some(ts) = ts_hint {
+            parsed.ts_ns = ts;
+        }
+    }
     if let Some(svc) = compose {
         parsed
             .facets
@@ -369,9 +563,11 @@ pub fn interpret(first: &str, rest: &str, origin: &Origin) -> ParsedEvent {
             parsed.facets.push(("service".into(), FacetValue::Str(svc)));
         }
     }
-    refine_stack_message(&mut parsed, &rest_clean);
-    if parsed.level == Level::Unknown && failure_text(&line, &rest_clean) {
-        parsed.level = Level::Error;
+    if !parsed_multiline_json {
+        refine_stack_message(&mut parsed, &rest_clean);
+        if parsed.level == Level::Unknown && failure_text(&line, &rest_clean) {
+            parsed.level = Level::Error;
+        }
     }
     apply_origin(&mut parsed, origin);
     parsed.message = crate::types::clip_str(&parsed.message, 4_000);
@@ -898,6 +1094,99 @@ billing_1 | INFO unrelated service line
         assert!(groups[1].first.starts_with("billing_1 |"));
         let ev = interpret(&groups[0].first, &groups[0].rest, &origin());
         assert_eq!(ev.level, Level::Error);
+        assert!(ev
+            .facets
+            .iter()
+            .any(|(k, v)| k == "service" && v.display() == "api_1"));
+    }
+
+    #[test]
+    fn reassembles_pretty_json_with_nested_objects_and_braces_in_strings() {
+        let raw = "\
+  {
+    \"level\": \"info\",
+    \"msg\": \"payload {not: a close} \\\"}\\nstill string\\\"\",
+    \"nested\": {
+      \"items\": [1, 2, {\"k\": \"v\"}]
+    }
+  }
+INFO after json
+";
+        let (groups, off) = extract_groups(raw.as_bytes(), 0, false);
+        assert_eq!(off, raw.len() as u64);
+        assert_eq!(groups.len(), 2, "groups: {groups:?}");
+        assert_eq!(groups[0].span_lines, 7);
+        let ev = interpret(&groups[0].first, &groups[0].rest, &origin());
+        assert_eq!(ev.format, "json");
+        assert_eq!(ev.level, Level::Info);
+        assert!(ev.message.starts_with("payload {not: a close}"));
+        assert_eq!(groups[1].first, "INFO after json");
+    }
+
+    #[test]
+    fn multiline_json_respects_line_cap_and_falls_back_on_malformed_or_unclosed() {
+        // Exceed MAX_MULTILINE_JSON_LINES -> falls back to line-by-line with zero dropped lines.
+        let mut too_long = String::from("{\n");
+        for i in 0..MAX_MULTILINE_JSON_LINES + 5 {
+            too_long.push_str(&format!("  \"k{i}\": {i},\n"));
+        }
+        too_long.push_str("  \"last\": true\n}\n");
+        let (groups, off) = extract_groups(too_long.as_bytes(), 0, false);
+        assert_eq!(off, too_long.len() as u64);
+        assert!(
+            groups.len() > 1,
+            "expected fallback when exceeding line cap, got {} group",
+            groups.len()
+        );
+        let total_lines: usize = groups.iter().map(|g| g.span_lines as usize).sum();
+        assert_eq!(total_lines, MAX_MULTILINE_JSON_LINES + 8);
+
+        // Unclosed `{` at EOF (streaming=false) falls back cleanly.
+        let unclosed = "{\n  \"a\": 1\n";
+        let (groups, off) = extract_groups(unclosed.as_bytes(), 0, false);
+        assert_eq!(off, unclosed.len() as u64);
+        assert_eq!(groups.len(), 2);
+
+        // Malformed JSON between braces falls back cleanly.
+        let malformed = "{\n  not valid json\n}\nINFO ok\n";
+        let (groups, off) = extract_groups(malformed.as_bytes(), 0, false);
+        assert_eq!(off, malformed.len() as u64);
+        assert_eq!(groups.len(), 4);
+    }
+
+    #[test]
+    fn multiline_json_holds_open_while_streaming_and_completes_on_close() {
+        let part1 = "{\n  \"level\": \"warn\",\n";
+        let (groups, off) = extract_groups(part1.as_bytes(), 0, true);
+        assert!(groups.is_empty(), "expected hold while unclosed");
+        assert_eq!(off, 0);
+
+        let full = "{\n  \"level\": \"warn\",\n  \"msg\": \"done\"\n  }\n";
+        let (groups, off) = extract_groups(full.as_bytes(), 0, true);
+        assert_eq!(off, full.len() as u64);
+        assert_eq!(groups.len(), 1);
+        let ev = interpret(&groups[0].first, &groups[0].rest, &origin());
+        assert_eq!(ev.level, Level::Warn);
+        assert_eq!(ev.message, "done");
+    }
+
+    #[test]
+    fn reassembles_compose_prefixed_pretty_json() {
+        let raw = "\
+api_1 | {
+api_1 |   \"level\": \"error\",
+api_1 |   \"msg\": \"compose boom\"
+api_1 | }
+worker_1 | INFO other
+";
+        let (groups, off) = extract_groups(raw.as_bytes(), 0, false);
+        assert_eq!(off, raw.len() as u64);
+        assert_eq!(groups.len(), 2, "groups: {groups:?}");
+        assert_eq!(groups[0].span_lines, 4);
+        let ev = interpret(&groups[0].first, &groups[0].rest, &origin());
+        assert_eq!(ev.format, "json");
+        assert_eq!(ev.level, Level::Error);
+        assert_eq!(ev.message, "compose boom");
         assert!(ev
             .facets
             .iter()

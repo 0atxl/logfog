@@ -110,6 +110,7 @@ logfog query --attach dev --json --after <next_cursor> 'level:error' --budget 20
 | --- | --- |
 | `level:error` / `level:>=warn` | Severity filter |
 | `service:api` / `-service:healthcheck` | Include or exclude facet value |
+| `(level:error OR status:>=500)` / `NOT (...)` / `-(...)` | Boolean `OR`/`\|\|`, `AND`/`&&`, `NOT`, and grouping (uppercase operators only; lowercase stays literal) |
 | `status:>=500` / `status:500..599` | Numeric comparison or inclusive range |
 | `"connection refused"` | Case-insensitive substring match |
 | `/disk full\|oom/i` | Regular expression (`i` for case-insensitive) |

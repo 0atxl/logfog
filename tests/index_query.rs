@@ -300,3 +300,80 @@ fn relative_time_bounds_anchor_to_wall_clock_for_live_and_max_ts_for_static() {
     assert!(followed.index.has_live_source());
     assert_eq!(followed.query("since:2m").unwrap().len(), 0);
 }
+
+#[test]
+fn or_grouping_and_negation_queries() {
+    let engine = load_query();
+    let msgs = |q: &str| {
+        let ids = engine.query(q).unwrap();
+        ids.into_iter()
+            .map(|id| engine.preview(id).unwrap().message)
+            .collect::<Vec<_>>()
+    };
+
+    let err_or_500 = msgs("level:error OR status:>=500");
+    assert_eq!(err_or_500.len(), 3, "{err_or_500:?}");
+    assert!(err_or_500.iter().any(|m| m.contains("timeout talking")));
+    assert!(err_or_500.iter().any(|m| m.contains("disk full")));
+    assert!(err_or_500.iter().any(|m| m.contains("missing widget")));
+
+    let grouped = msgs("(level:error OR level:warn) service:api");
+    let expected_grouped = {
+        let mut a = engine.query("level:error service:api").unwrap();
+        let b = engine.query("level:warn service:api").unwrap();
+        a.extend(b);
+        a.sort_unstable();
+        a.dedup();
+        a
+    };
+    assert_eq!(
+        engine
+            .query("(level:error OR level:warn) service:api")
+            .unwrap(),
+        expected_grouped
+    );
+    assert!(!grouped.is_empty());
+
+    // `-(...)` and `NOT (...)`.
+    let not_info_dbg = engine.query("-(level:info OR level:debug)").unwrap();
+    let not_info_dbg_kw = engine.query("NOT (level:info OR level:debug)").unwrap();
+    assert_eq!(not_info_dbg, not_info_dbg_kw);
+    for &id in &not_info_dbg {
+        let lvl = engine.preview(id).unwrap().level;
+        assert!(lvl != "info" && lvl != "debug", "unexpected level {lvl}");
+    }
+
+    // `NOT service:healthcheck` matches `-service:healthcheck`.
+    assert_eq!(
+        engine.query("NOT service:healthcheck").unwrap(),
+        engine.query("-service:healthcheck").unwrap()
+    );
+
+    // Time bounds inside OR branches.
+    let time_or = engine
+        .query("(level:error since:2s) OR /disk full/")
+        .unwrap();
+    assert!(!time_or.is_empty());
+    assert!(time_or
+        .iter()
+        .any(|&id| engine.preview(id).unwrap().message.contains("disk full")));
+
+    // Negated time bound returns only events strictly before the cutoff (or timeless).
+    let recent = engine.query("since:2s").unwrap();
+    let older = engine.query("-since:2s").unwrap();
+    assert_eq!(recent.len() + older.len(), engine.len() as usize);
+    for id in &recent {
+        assert!(!older.contains(id));
+    }
+
+    // Lowercase `or` stays a literal substring search.
+    let lit_or = engine.query("or").unwrap();
+    for &id in &lit_or {
+        let bytes = engine.index.raw_bytes(id).unwrap();
+        let raw = String::from_utf8_lossy(&bytes).to_lowercase();
+        assert!(raw.contains("or"), "expected literal 'or' in {raw}");
+    }
+
+    // Invalid syntax surfaces an error cleanly.
+    assert!(engine.query("(level:error").is_err());
+}

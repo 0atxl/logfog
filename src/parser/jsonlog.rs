@@ -71,7 +71,11 @@ pub fn parse_json_line(line: &str) -> Option<ParsedEvent> {
         message = stack.lines().next().unwrap_or("").to_string();
     }
     if message.is_empty() {
-        message = line.chars().take(300).collect();
+        message = if line.contains('\n') {
+            value.to_string().chars().take(300).collect()
+        } else {
+            line.chars().take(300).collect()
+        };
     }
 
     let mut facets = Vec::new();

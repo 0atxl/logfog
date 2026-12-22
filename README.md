@@ -90,7 +90,7 @@ The explorer listens on `127.0.0.1` only and prints a URL with a per-launch toke
 ## Query language
 
 ```text
-level:error service:api status:>=500 -service:healthcheck "timeout" /disk full/ since:1h
+(level:error OR status:>=500) service:api -service:healthcheck "timeout" /disk full/ since:1h
 ```
 
 | Form | Meaning |
@@ -98,6 +98,10 @@ level:error service:api status:>=500 -service:healthcheck "timeout" /disk full/ 
 | `field:value` | Facet equality. `level` compares the parsed severity. |
 | `field:>=N` `>` `<` `<=` | Numeric compare. `status:500..599` is an inclusive range. |
 | `-field:value` | Exclude rows whose facet matches. |
+| `OR` / `\|\|` | Logical OR (must be uppercase `OR`). |
+| `AND` / `&&` | Logical AND (optional; adjacent terms are implicitly ANDed). |
+| `NOT` / `-( ... )` | Negate a term or grouped expression. |
+| `( ... )` | Parenthesized grouping. Precedence (lowest to highest): `OR` < `AND` < `NOT` < `( ... )`. Lowercase `or`/`and`/`not` and quoted `"OR"` remain literal substring terms. |
 | `"substring"` | Case-insensitive substring over the raw event (ANSI stripped). |
 | `/regex/i` | Regex. Add `i` for case-insensitive. |
 | `since:1h` `from:` | Lower time bound. For live sources (`stdin`, `run`/`--attach`, `--follow`), durations are relative to **wall-clock time** (`now - duration`). For static files, durations stay relative to the **newest event**, so historical files still match. Absolute RFC3339 timestamps are used as-is. |
@@ -217,7 +221,7 @@ Pass every file, glob, `--attach`, `--ssh`, `--docker`, or `--journald` source a
 
 Per line, after a Docker Compose prefix (`api_1 | …`) is peeled off:
 
-- **JSON / NDJSON** — pino, bunyan, zap, slog, winston, structlog. `level` may be a name or a pino number (`10..60` → TRACE..FATAL). `time` / `timestamp` / `ts` / `@timestamp` may be RFC3339 or unix s/ms/µs/ns. `msg` / `message` is the message. `err` / `error` / `stack` are kept. Correlation ids (`req_id`, `request_id`, `trace_id`, `span_id`, `correlation_id`, and the camelCase forms) are indexed for `trace`.
+- **JSON / NDJSON** — pino, bunyan, zap, slog, winston, structlog. Pretty-printed multi-line JSON objects (including behind Docker Compose prefixes) are reassembled via brace-balanced scanning, capped at 256 lines and 128 KiB (falling back cleanly to line-by-line parsing if malformed, unclosed at EOF, or over the cap). `level` may be a name or a pino number (`10..60` → TRACE..FATAL). `time` / `timestamp` / `ts` / `@timestamp` may be RFC3339 or unix s/ms/µs/ns. `msg` / `message` is the message. `err` / `error` / `stack` are kept. Correlation ids (`req_id`, `request_id`, `trace_id`, `span_id`, `correlation_id`, and the camelCase forms) are indexed for `trace`.
 - **journald JSON** — `MESSAGE`, `PRIORITY`, `__REALTIME_TIMESTAMP`, `SYSLOG_IDENTIFIER`, `_SYSTEMD_UNIT`, `_HOSTNAME`.
 - **logfmt** — the whole line must be `key=value` pairs, quotes included. Numbers stay numbers, which is why `status:>=500` works. The scanner is hand-written: the `logfmt` crate returns strings only, and a second parse would throw away the type.
 - **Plain text** — leading timestamps, a level word, and inline `key=value` tokens. ANSI is stripped for indexing and kept in the raw bytes for display.
