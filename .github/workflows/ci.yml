@@ -22,6 +22,14 @@ jobs:
             echo "Found forbidden former codename in tracked files" >&2
             exit 1
           fi
+          if rg -i 'mis[t]y' .; then
+            echo "Found forbidden former codename in workspace files" >&2
+            exit 1
+          fi
+          if git ls-files | grep -i 'mis[t]y'; then
+            echo "Found forbidden former codename in tracked filenames" >&2
+            exit 1
+          fi
           BAD_TRACKED=$(git ls-files 'docs/' ':(glob)*.md' | grep -vx 'README.md' || true)
           if [ -n "$BAD_TRACKED" ]; then
             echo "Forbidden docs or non-README root markdown tracked in git:" >&2
@@ -153,6 +161,50 @@ jobs:
           ' "$HTTP_LIST"
           HTTP_SUMMARY=$($INSPECTOR --transport http --header "x-logfog-token: $TOKEN" --method tools/call --tool-name logfog_summary "$MCP_URL")
           check_ok "$HTTP_SUMMARY" "events 242"
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Cargo audit
+        run: cargo audit
+
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Criterion regression gate (>20% fails)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+          else
+            BASE_SHA="$PUSH_BEFORE"
+          fi
+          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BASE_SHA}:benches/core.rs" 2>/dev/null; then
+            BASE_DIR=$(mktemp -d)
+            trap 'git worktree remove --force "$BASE_DIR" 2>/dev/null || rm -rf "$BASE_DIR"' EXIT
+            git worktree add --detach "$BASE_DIR" "$BASE_SHA"
+            (cd "$BASE_DIR" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo bench --bench core -- --save-baseline base)
+            cargo bench --bench core -- --save-baseline head
+            python3 scripts/check_bench_regression.py --criterion-dir target/criterion --base base --new head --max-regression-pct 20 --min-benchmarks 4
+          else
+            echo "No prior benches/core.rs baseline at BASE_SHA=${BASE_SHA:-none}; establishing head baseline."
+            cargo bench --bench core -- --save-baseline head
+            python3 scripts/check_bench_regression.py --criterion-dir target/criterion --base head --new head --max-regression-pct 20 --min-benchmarks 4
+          fi
 
   msrv:
     runs-on: ubuntu-latest

@@ -249,9 +249,11 @@ Drain is an in-process fixed-depth prefix tree (depth 4, counting the length roo
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo audit
+cargo bench --bench core -- --save-baseline head
 ```
 
-Fixtures live in `tests/fixtures/` (including pinned contract goldens in `tests/fixtures/golden/`). Coverage includes mixed-format ingest (pino levels, logfmt, text, Python/Rust/Node/Go stacks, ANSI), byte-offset round trips, facet queries, Drain templates, rolling spool eviction, unified JSON contract goldens, cursor polling and reset handling, `--budget` capping, secret redaction, Agent Skill frontmatter and `logfog setup` idempotency, the HTTP API, MCP JSON-RPC tool calls, external `rmcp` client conformance, and a live-append scaling check. GitHub Actions runs fmt, clippy, `cargo test`, `@modelcontextprotocol/inspector --cli --strict` conformance, and a locked `cargo check` on Rust 1.91.
+Fixtures live in `tests/fixtures/` (including pinned contract goldens in `tests/fixtures/golden/`). Coverage includes mixed-format ingest (pino levels, logfmt, text, Python/Rust/Node/Go stacks, pretty-printed multi-line JSON, ANSI), byte-offset round trips, facet and boolean `OR`/grouping queries, Drain templates, rolling spool eviction, unified JSON contract goldens, cursor polling and reset handling, `--budget` capping, secret redaction, Agent Skill frontmatter and `logfog setup` idempotency, the HTTP API, MCP JSON-RPC tool calls, external `rmcp` client conformance, and a live-append scaling check. GitHub Actions runs repo hygiene (including `rg` codename and tracked-docs guards), fmt, clippy, `cargo test`, `cargo deny` (configured in `deny.toml`), `cargo audit`, a Criterion benchmark regression gate (`benches/core.rs` + `scripts/check_bench_regression.py`, failing on `> 20%` median regressions), `@modelcontextprotocol/inspector --cli --strict` conformance, and a locked `cargo check` on Rust 1.91.
 
 ## Limitations
 
