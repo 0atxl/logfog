@@ -1,9 +1,9 @@
-# cargo-deny configuration (schema v2)
+# cargo-deny configuration
 # Verified against Cargo.lock (278 packages, MSRV <= 1.91).
-version = 2
 
 [advisories]
 yanked = "deny"
+unmaintained = "all"
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is flagged unmaintained; migration to jiff is tracked separately" },
     { id = "RUSTSEC-2026-0542", reason = "humantime is flagged unmaintained; duration parser replacement is tracked separately" },
